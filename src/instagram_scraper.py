@@ -237,7 +237,14 @@ class InstagramReelsScraper:
 
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
+                launch_opts: Dict[str, Any] = {"headless": True}
+                if os.name == "posix" and not os.path.exists(p.chromium.executable_path):
+                    # Streamlit Cloud has no "playwright install" step, so use
+                    # the system Chromium that packages.txt installs there.
+                    system_chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+                    if system_chromium:
+                        launch_opts["executable_path"] = system_chromium
+                browser = p.chromium.launch(**launch_opts)
                 context = browser.new_context(
                     viewport={"width": 1280, "height": 900},
                     user_agent=(

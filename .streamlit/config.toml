@@ -1,0 +1,10 @@
+[theme]
+base = "dark"
+primaryColor = "#6366f1"
+
+[server]
+# Only cookies.txt files are uploaded, so 2 MB is plenty.
+maxUploadSize = 2
+
+[browser]
+gatherUsageStats = false

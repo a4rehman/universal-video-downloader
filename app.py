@@ -12,6 +12,7 @@ Advanced settings are available but hidden until you open them.
 import mimetypes
 import os
 import time
+from functools import partial
 
 import streamlit as st
 
@@ -23,12 +24,12 @@ from src.media import AdvancedOptions, JobStatus
 from src.extractor import extract_media_info, looks_like_collection
 from src.downloader import download_media
 from src.queue import QueueManager
-from src.history import search_history, clear_history, delete_history_item, add_history_record
-from src.favorites import load_favorites, add_favorite, remove_favorite, clear_favorites
-from src.settings import load_settings, save_settings
+from src import runtime
+from src.library import SavedLibrary, SessionLibrary
+from src.settings import DEFAULT_SETTINGS, load_settings, save_settings
 from src.errors import map_exception_to_user_message
 from src.ui import inject_custom_css, render_hero, render_legal_notice
-from src.database import get_database_status, apply_migrations, sync_local_to_cloud
+from src.database import get_database_status, apply_migrations, is_db_configured, sync_local_to_cloud
 
 
 # ---------------------------------------------------------------------------
@@ -43,6 +44,32 @@ st.set_page_config(
 
 inject_custom_css()
 
+# True on a shared server (Streamlit Community Cloud), False on a PC.
+WEB = runtime.is_web_mode()
+
+
+def _require_password():
+    """Asks for APP_PASSWORD on the web, when the owner has set one."""
+    if not WEB or not runtime.get_app_password() or st.session_state.get("signed_in"):
+        return
+    st.markdown("## 🔒 OmniStream")
+    with st.form("sign_in_form"):
+        entered = st.text_input("Password", type="password")
+        if st.form_submit_button("Open", type="primary"):
+            if runtime.password_matches(entered):
+                st.session_state.signed_in = True
+                st.rerun()
+            time.sleep(1)  # Slows down password guessing.
+            st.error("That password is not correct.")
+    st.stop()
+
+
+_require_password()
+
+# History and saved links may only be kept permanently when one person uses the
+# app: always on a PC, and on the web only behind a password with TiDB set up.
+KEEP_LIBRARY = not WEB or (bool(runtime.get_app_password()) and is_db_configured())
+
 for _key, _default in {
     "analyzed_meta": None,
     "last_analyzed_url": "",
@@ -53,14 +80,29 @@ for _key, _default in {
     if _key not in st.session_state:
         st.session_state[_key] = _default
 
+if WEB:
+    if "session_dir" not in st.session_state:
+        st.session_state.session_dir = runtime.new_session_dir()
+    runtime.touch_session(st.session_state.session_dir)
+    runtime.sweep_expired_sessions()
+
+if "library" not in st.session_state:
+    st.session_state.library = SavedLibrary() if KEEP_LIBRARY else SessionLibrary()
+library = st.session_state.library
+
 if "settings" not in st.session_state:
-    st.session_state.settings = load_settings()
+    st.session_state.settings = (
+        runtime.web_settings(DEFAULT_SETTINGS, st.session_state.session_dir)
+        if WEB else load_settings()
+    )
 
 if "queue_mgr" not in st.session_state:
     st.session_state.queue_mgr = QueueManager(
         max_concurrency=int(st.session_state.settings.get("max_concurrency", 2)),
         cookies_browser=st.session_state.settings.get("cookies_browser"),
         cookies_file=st.session_state.settings.get("cookies_file"),
+        history_writer=library.add_history_record,
+        playlist_limit=runtime.MAX_WEB_PLAYLIST_ITEMS if WEB else None,
     )
 
 # Shown in the sidebar "System check" panel. Cached because Streamlit re-runs
@@ -112,9 +154,44 @@ def _go(page: str):
     st.session_state.nav_v2 = page
 
 
+def _open_file(path: str):
+    return open(path, "rb")
+
+
+def _save_button(path: str, key: str, mime: str = None):
+    """
+    Offers a finished file to the browser.
+
+    The file is opened only after the click. Passing an open file instead made
+    Streamlit read every finished video into memory on every page refresh.
+    """
+    st.download_button(
+        "💾 Save to my device",
+        data=partial(_open_file, path),
+        file_name=os.path.basename(path),
+        mime=mime or _mime_for("", path),
+        key=key,
+        width="stretch",
+        on_click="ignore",
+    )
+
+
+_last_card = {}
+
+
+def _forget_last_download():
+    """Drops the current result. On the web its file is deleted to free space."""
+    last = st.session_state.get("last_download")
+    if last:
+        runtime.delete_result(last.get("path"))
+    st.session_state.last_download = None
+    if _last_card.get("slot") is not None:
+        _last_card["slot"].empty()
+
+
 def _reset_download():
     """Clear the current link/result so the user can start fresh."""
-    st.session_state.last_download = None
+    _forget_last_download()
     st.session_state.analyzed_meta = None
     st.session_state.last_analyzed_url = ""
     st.session_state.media_url_input = ""
@@ -127,6 +204,19 @@ def _set_all(keys, value):
 
 def _default_dir() -> str:
     return st.session_state.settings.get("download_path", get_default_download_directory())
+
+
+def _folder_input(key: str = "single_folder") -> str:
+    """Lets PC users pick a folder. Web visitors always use their own temporary one."""
+    if WEB:
+        st.caption("Files are kept in your private temporary space until you save them.")
+        return _default_dir()
+    return st.text_input(
+        "Save to folder",
+        value=_default_dir(),
+        key=key,
+        help="The folder on this PC where the file is stored.",
+    )
 
 
 def _duration(seconds) -> str:
@@ -174,19 +264,17 @@ def _render_last_download():
     with st.container(border=True):
         st.markdown("### ✅ Your file is ready")
         st.markdown(f"**{name}**  ·  `{size}`")
-        with open(path, "rb") as fh:
-            st.download_button(
-                "💾 Save to my device",
-                data=fh,
-                file_name=name,
-                mime=last.get("mime", "application/octet-stream"),
-                width="stretch",
-                key=f"save_last_{last.get('ts')}",
+        _save_button(path, key=f"save_last_{last.get('ts')}", mime=last.get("mime"))
+        if WEB:
+            st.caption(
+                "Click the button to save the file now. The copy on the web server is "
+                "temporary and is deleted when you start another download or leave."
             )
-        st.caption(
-            "The file is saved on the computer running OmniStream. "
-            "Click the button to save a copy to this device."
-        )
+        else:
+            st.caption(
+                f"Saved on this PC: `{path}`. "
+                "Use the button only if you are browsing from another device."
+            )
         st.button(
             "⬇️ Download something else",
             on_click=_reset_download,
@@ -213,6 +301,7 @@ def _start_download(meta, media_type, quality_key, audio_codec, audio_quality, t
         )
         return
 
+    _forget_last_download()
     progress = st.progress(0.0, text="Starting download…")
     status_line = st.empty()
 
@@ -263,7 +352,7 @@ def _start_download(meta, media_type, quality_key, audio_codec, audio_quality, t
 
     if success and os.path.isfile(result) and os.path.getsize(result) > 0:
         size = format_bytes(os.path.getsize(result))
-        add_history_record(
+        library.add_history_record(
             url=meta.url,
             title=meta.title,
             platform=meta.platform,
@@ -318,7 +407,7 @@ def _media_card(meta, auto_download=False):
             if details:
                 st.caption("   •   ".join(details))
             if st.button("⭐ Save this link", key=f"fav_{abs(hash(meta.url))}"):
-                add_favorite(meta.url, meta.title, meta.platform)
+                library.add_favorite(meta.url, meta.title, meta.platform)
                 st.toast("Saved to your Library", icon="⭐")
 
     st.markdown("#### What would you like to download?")
@@ -365,11 +454,7 @@ def _media_card(meta, auto_download=False):
         audio_codec, audio_quality = "MP3", "192 kbps"
 
     with st.expander("🛠️ Advanced options (optional)"):
-        target_dir = st.text_input(
-            "Save to folder",
-            value=_default_dir(),
-            help="The folder on the computer running OmniStream where the file is stored.",
-        )
+        target_dir = _folder_input()
         custom_filename = st.text_input(
             "Custom file name (optional)",
             placeholder="Leave empty to use the video title",
@@ -632,7 +717,18 @@ def page_download():
         unsafe_allow_html=True,
     )
 
-    _render_last_download()
+    if WEB:
+        limit_mb = runtime.max_file_bytes() // (1024 * 1024)
+        st.info(
+            f"🌐 **Web version.** Files up to {limit_mb} MB, and up to "
+            f"{runtime.MAX_WEB_PLAYLIST_ITEMS} videos from one playlist. YouTube and some other "
+            "sites often block web servers. For those, and for long movies, use OmniStream on your PC."
+        )
+
+    # A placeholder, so starting a new download can take the old card away.
+    _last_card["slot"] = st.empty()
+    with _last_card["slot"].container():
+        _render_last_download()
 
     tab_one, tab_many = st.tabs(["🔗 One link", "📋 Many links"])
 
@@ -730,7 +826,7 @@ def _batch_tab():
         quality_choice = st.selectbox("Quality", QUALITY_CHOICES, index=0)
 
     with st.expander("🛠️ Advanced options (optional)"):
-        target_dir = st.text_input("Save to folder", value=_default_dir())
+        target_dir = _folder_input(key="batch_folder")
 
     if st.button("⬇️ Add all links to My Downloads", type="primary", width="stretch"):
         urls = [line.strip() for line in text.splitlines() if line.strip()]
@@ -758,6 +854,9 @@ def _batch_tab():
                     with st.spinner(f"Looking up {link[:60]}…"):
                         meta = extract_media_info(
                             link,
+                            playlist_limit=int(
+                                st.session_state.settings.get("playlist_limit", 0) or 0
+                            ) or None,
                             cookies_browser=st.session_state.settings.get("cookies_browser"),
                             cookies_file=st.session_state.settings.get("cookies_file"),
                         )
@@ -804,7 +903,12 @@ def _batch_tab():
 # ---------------------------------------------------------------------------
 def page_queue():
     st.markdown("## 📥 My Downloads")
-    st.caption("Everything you add is downloaded here, one at a time.")
+    st.caption("Everything you add is downloaded here, in the background.")
+    if WEB:
+        st.caption(
+            "Save each file when it is done, then remove it to free space. "
+            "Keep this page open: files are deleted about an hour after you leave."
+        )
 
     queue_mgr = st.session_state.queue_mgr
     jobs = queue_mgr.get_all_jobs()
@@ -872,14 +976,9 @@ def page_queue():
                 and os.path.isfile(job.result_file)
                 and os.path.getsize(job.result_file) > 0
             ):
-                with open(job.result_file, "rb") as fh:
-                    st.download_button(
-                        "💾 Save to my device",
-                        data=fh,
-                        file_name=os.path.basename(job.result_file),
-                        key=f"dl_{job.job_id}",
-                        width="stretch",
-                    )
+                _save_button(job.result_file, key=f"dl_{job.job_id}")
+            elif WEB and job.status == JobStatus.COMPLETED:
+                st.caption("This file was removed from the server. Download it again if you need it.")
 
             if job.status == JobStatus.FAILED and job.error_info:
                 st.error(
@@ -915,7 +1014,12 @@ def page_queue():
 # ---------------------------------------------------------------------------
 def page_library():
     st.markdown("## 📚 Library")
-    st.caption("Your past downloads and saved links live here.")
+    st.caption(
+        "Your past downloads and saved links live here."
+        if KEEP_LIBRARY else
+        "Your downloads and saved links from this visit. Only you can see them, "
+        "and they are cleared when you leave."
+    )
 
     history_tab, saved_tab = st.tabs(["📜 Download history", "⭐ Saved links"])
 
@@ -937,7 +1041,7 @@ def page_library():
         with sort_col:
             sort_by = st.selectbox("Sort", ["Newest", "Oldest", "Title (A-Z)"])
 
-        records = search_history(
+        records = library.search_history(
             query=query,
             platform_filter=platform_filter,
             type_filter=type_filter,
@@ -959,7 +1063,10 @@ def page_library():
                     disabled=not confirm_clear,
                     key="clear_history_btn",
                 ):
-                    clear_history()
+                    if WEB:
+                        for record in library.search_history():
+                            runtime.delete_result(record.get("file_path"))
+                    library.clear_history()
                     st.rerun()
 
         if not records:
@@ -974,29 +1081,24 @@ def page_library():
                             f"{record.get('platform')}  ·  {record.get('format')} "
                             f"({record.get('resolution')})  ·  {record.get('size')}"
                         )
-                        st.caption(f"{record.get('date')}  ·  {record.get('file_path')}")
+                        # A server path means nothing to a web visitor.
+                        st.caption(
+                            str(record.get("date")) if WEB
+                            else f"{record.get('date')}  ·  {record.get('file_path')}"
+                        )
                         st.caption(f"🔗 {(record.get('url') or '')[:70]}")
                     with save_col:
                         file_path = record.get("file_path")
                         if file_path and os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
-                            try:
-                                with open(file_path, "rb") as fh:
-                                    st.download_button(
-                                        "💾 Save to my device",
-                                        data=fh,
-                                        file_name=os.path.basename(file_path),
-                                        key=f"dl_hist_{record.get('id')}",
-                                        width="stretch",
-                                    )
-                            except Exception:
-                                pass
+                            _save_button(file_path, key=f"dl_hist_{record.get('id')}")
                     with delete_col:
                         if st.button("🗑️", key=f"del_h_{record.get('id')}", help="Remove from history"):
-                            delete_history_item(record.get("id"))
+                            runtime.delete_result(record.get("file_path"))
+                            library.delete_history_item(record.get("id"))
                             st.rerun()
 
     with saved_tab:
-        favorites = load_favorites()
+        favorites = library.load_favorites()
         if not favorites:
             st.info(
                 "No saved links yet. Click '⭐ Save this link' when previewing a video to add it here."
@@ -1015,7 +1117,7 @@ def page_library():
                     disabled=not confirm_clear_favs,
                     key="clear_favorites_btn",
                 ):
-                    clear_favorites()
+                    library.clear_favorites()
                     st.rerun()
 
             for favorite in favorites:
@@ -1047,13 +1149,55 @@ def page_library():
                                     st.error(f"❌ Could not add this link: {exc}")
                     with remove_col:
                         if st.button("🗑️", key=f"del_fav_{favorite.get('id')}", help="Remove"):
-                            remove_favorite(favorite.get("id"))
+                            library.remove_favorite(favorite.get("id"))
                             st.rerun()
 
 
 # ---------------------------------------------------------------------------
 # Page: Settings
 # ---------------------------------------------------------------------------
+def _pc_cookies_input(settings):
+    st.caption(
+        "If a site asks you to log in, you can let OmniStream use your browser cookies."
+    )
+    cookie_options = [
+        "None", "chrome", "firefox", "edge", "brave",
+        "opera", "vivaldi", "chromium", "safari",
+    ]
+    saved_browser = settings.get("cookies_browser") or "None"
+    browser_index = (
+        cookie_options.index(saved_browser.lower())
+        if saved_browser and saved_browser.lower() in cookie_options
+        else 0
+    )
+    browser_choice = st.selectbox("Browser cookies", cookie_options, index=browser_index)
+    cookies_browser = None if browser_choice == "None" else browser_choice
+    cookies_file = st.text_input(
+        "Or a cookies.txt file path",
+        value=settings.get("cookies_file", "") or "",
+        help="Export cookies with a browser extension, then paste the file path here.",
+    )
+    return cookies_browser, cookies_file
+
+
+def _web_cookies_input():
+    session_dir = st.session_state.session_dir
+    current = st.session_state.settings.get("cookies_file") or ""
+    st.caption(
+        "If a site asks you to log in, you can upload a cookies.txt file. It works like a "
+        "password for that site, so use a spare account. It is kept only for your visit, "
+        "other visitors cannot use it, and it is deleted from the server after you leave."
+    )
+    uploaded = st.file_uploader("cookies.txt file", type=["txt"])
+    remove = st.checkbox("Remove my cookies file", disabled=not current)
+    if remove:
+        runtime.delete_cookies(session_dir)
+        return None, ""
+    if uploaded is not None:
+        return None, runtime.save_cookies(session_dir, uploaded.getvalue())
+    return None, current
+
+
 def page_settings():
     st.markdown("## ⚙️ Settings")
     st.caption("Everything here is optional. The defaults work well for most people.")
@@ -1063,12 +1207,15 @@ def page_settings():
     media_index = ["Video", "Audio", "Image"].index(default_media) if default_media in ("Video", "Audio", "Image") else 0
 
     with st.form("settings_form"):
-        st.markdown("#### Where to save files")
-        download_path = st.text_input(
-            "Download folder",
-            value=settings.get("download_path", get_default_download_directory()),
-            help="Files are saved here on the computer running OmniStream.",
-        )
+        if WEB:
+            download_path = _default_dir()
+        else:
+            st.markdown("#### Where to save files")
+            download_path = st.text_input(
+                "Download folder",
+                value=settings.get("download_path", get_default_download_directory()),
+                help="Files are saved here on this PC.",
+            )
 
         st.markdown("#### Defaults")
         default_media_choice = st.selectbox(
@@ -1091,7 +1238,7 @@ def page_settings():
         concurrency = st.slider(
             "How many files to download at the same time",
             min_value=1,
-            max_value=5,
+            max_value=2 if WEB else 5,
             value=int(settings.get("max_concurrency", 2)),
             help=(
                 "On a slow connection use 1 or 2. More parallel downloads split "
@@ -1111,26 +1258,10 @@ def page_settings():
         )
 
         with st.expander("🔐 Private or age-restricted videos"):
-            st.caption(
-                "If a site asks you to log in, you can let OmniStream use your browser cookies."
-            )
-            cookie_options = [
-                "None", "chrome", "firefox", "edge", "brave",
-                "opera", "vivaldi", "chromium", "safari",
-            ]
-            saved_browser = settings.get("cookies_browser") or "None"
-            browser_index = (
-                cookie_options.index(saved_browser.lower())
-                if saved_browser and saved_browser.lower() in cookie_options
-                else 0
-            )
-            browser_choice = st.selectbox("Browser cookies", cookie_options, index=browser_index)
-            cookies_browser = None if browser_choice == "None" else browser_choice
-            cookies_file = st.text_input(
-                "Or a cookies.txt file path",
-                value=settings.get("cookies_file", "") or "",
-                help="Export cookies with a browser extension, then paste the file path here.",
-            )
+            if WEB:
+                cookies_browser, cookies_file = _web_cookies_input()
+            else:
+                cookies_browser, cookies_file = _pc_cookies_input(settings)
 
         submitted = st.form_submit_button(
             "💾 Save settings",
@@ -1149,14 +1280,21 @@ def page_settings():
                 "cookies_browser": cookies_browser,
                 "cookies_file": cookies_file,
             }
-            save_settings(new_config)
-            st.session_state.settings = load_settings()
+            if WEB:
+                # Kept for this visit only, so visitors never change each other's settings.
+                st.session_state.settings = {**settings, **new_config}
+            else:
+                save_settings(new_config)
+                st.session_state.settings = load_settings()
             st.session_state.queue_mgr.set_concurrency(concurrency)
             st.session_state.queue_mgr.set_cookies(
                 cookies_browser=cookies_browser,
                 cookies_file=cookies_file,
             )
             st.success("✅ Settings saved.")
+
+    if not KEEP_LIBRARY:
+        return
 
     with st.expander("☁️ Cloud sync (optional)"):
         db_health = get_database_status()
@@ -1185,6 +1323,8 @@ def page_settings():
                     f"Uploaded {history_count} history record(s) and {favorite_count} saved link(s)."
                 )
         st.caption(
+            "Cloud sync shares your history and saved links between your PC and your web app."
+            if WEB else
             "OmniStream works without cloud sync. Your history and saved links stay on this computer."
         )
 
@@ -1205,9 +1345,16 @@ def page_help():
     )
 
     st.markdown("### Common questions")
+    if WEB:
+        with st.expander("Why does YouTube fail here but work on my PC?"):
+            st.write(
+                "YouTube blocks many requests that come from cloud servers. Your PC uses your "
+                "home internet, which is normally not blocked. This is YouTube's choice, so the "
+                "web version cannot fully fix it."
+            )
     with st.expander("Why do I need to click 'Save to my device'?"):
         st.write(
-            "OmniStream saves the file on the computer or server that is running it. "
+            "OmniStream first saves the file on the computer or server that is running it. "
             "The green button sends a copy to the device you are browsing from."
         )
     with st.expander("The video plays but I hear no sound"):
@@ -1222,6 +1369,9 @@ def page_help():
         )
     with st.expander("A video is private or asks me to log in"):
         st.write(
+            "Open **Settings → Private or age-restricted videos** and upload a cookies.txt file. "
+            "On the web version it is kept only for your visit."
+            if WEB else
             "Open **Settings → Private or age-restricted videos** and choose your browser, "
             "or paste a cookies.txt file path. Close your browser completely before using browser cookies."
         )
@@ -1232,6 +1382,9 @@ def page_help():
         )
     with st.expander("Where are my files saved?"):
         st.write(
+            "On the web version, files stay on the server only for a short time. "
+            "Click **Save to my device** to keep them."
+            if WEB else
             "By default, files go to your Downloads folder inside an OmniStream folder. "
             "You can change this in **Settings**."
         )
@@ -1276,6 +1429,7 @@ with st.sidebar:
         st.markdown(f"FFmpeg: {'✅' if sys_status['ffmpeg']['status'] else '❌'}")
         st.markdown(f"FFprobe: {'✅' if sys_status['ffprobe']['status'] else '❌'}")
         st.markdown(f"Internet: {'✅' if sys_status['network']['status'] else '⚠️'}")
+        st.markdown(f"Running on: {'🌐 **Web**' if WEB else '💻 **This PC**'}")
         db_info = sys_status.get("database", {})
         db_state = db_info.get("status", "Not configured")
         if db_state == "Connected":

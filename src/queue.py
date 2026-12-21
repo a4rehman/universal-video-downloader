@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Callable, Any
 from .media import DownloadJob, JobStatus, AdvancedOptions, MediaMetadata
 from .downloader import download_media
 from .history import add_history_record
+from .runtime import delete_result
 from .errors import map_exception_to_user_message
 from .filesystem import format_bytes, get_default_download_directory
 from .validators import sanitize_filename
@@ -27,7 +28,13 @@ class QueueManager:
     Thread-safe Queue Manager governing media download tasks.
     """
     def __init__(self, max_concurrency: int = 2, cookies_browser: Optional[str] = None,
-                 cookies_file: Optional[str] = None):
+                 cookies_file: Optional[str] = None,
+                 history_writer: Optional[Callable[..., bool]] = None,
+                 playlist_limit: Optional[int] = None):
+        # None means the permanent history in history.py.
+        self.history_writer = history_writer
+        # Caps how many videos one playlist link may add. None means all.
+        self.playlist_limit = playlist_limit
         self.max_concurrency = self._clamp_concurrency(max_concurrency)
         self.cookies_browser = cookies_browser
         self.cookies_file = cookies_file
@@ -141,6 +148,7 @@ class QueueManager:
         retry and cancel handling.
         """
         output_dir = output_dir or get_default_download_directory()
+        limit = limit or self.playlist_limit
 
         if meta.is_playlist:
             entries = [p for p in (meta.playlist_items or []) if getattr(p, "selected", True)]
@@ -154,12 +162,15 @@ class QueueManager:
 
             jobs = []
             for entry in entries:
+                if self.playlist_limit and len(jobs) >= self.playlist_limit:
+                    break
                 # If this entry is itself a playlist/show, expand its episodes into jobs
                 if "list=" in entry.url:
                     try:
                         from .extractor import extract_media_info
                         sub_meta = extract_media_info(
                             entry.url,
+                            playlist_limit=limit,
                             cookies_browser=self.cookies_browser,
                             cookies_file=self.cookies_file,
                         )
@@ -168,7 +179,7 @@ class QueueManager:
                             show_folder = sanitize_filename(show_prefix, fallback="Show")
                             show_dir = os.path.join(output_dir, show_folder)
                             os.makedirs(show_dir, exist_ok=True)
-                            for sub_item in sub_meta.playlist_items:
+                            for sub_item in sub_meta.playlist_items[:limit and max(0, limit - len(jobs))]:
                                 jobs.append(self.add_job(
                                     url=sub_item.url,
                                     title=f"{show_prefix} - {sub_item.title}",
@@ -318,7 +329,7 @@ class QueueManager:
                     job.result_file = result
                     job.finished_at = time.time()
                     size_str = format_bytes(job.downloaded_bytes or (job.total_bytes if job.total_bytes else None))
-                    add_history_record(
+                    (self.history_writer or add_history_record)(
                         url=job.url,
                         title=job.title,
                         platform=job.platform,
@@ -394,6 +405,7 @@ class QueueManager:
         with self.lock:
             if job_id in self.jobs:
                 self.cancel_job(job_id)
+                delete_result(self.jobs[job_id].result_file)
                 del self.jobs[job_id]
                 if job_id in self.cancel_events:
                     del self.cancel_events[job_id]
@@ -408,6 +420,7 @@ class QueueManager:
         with self.lock:
             completed_ids = [jid for jid, j in self.jobs.items() if j.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)]
             for jid in completed_ids:
+                delete_result(self.jobs[jid].result_file)
                 del self.jobs[jid]
                 if jid in self.cancel_events:
                     del self.cancel_events[jid]

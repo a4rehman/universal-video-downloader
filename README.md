@@ -8,6 +8,23 @@ Powered by `yt-dlp`, `FFmpeg`, and `Streamlit`.
 
 ---
 
+## 💻 On your PC and 🌐 on the web
+
+The same code runs in both places and adapts by itself.
+
+| | On your PC (`run_app.bat`) | On the web (Streamlit Community Cloud) |
+| --- | --- | --- |
+| Where files go | Any folder you choose, such as `D:\movies` | A temporary folder on the server. Click **Save to my device** to keep a file. |
+| File size | No limit | 300 MB per file (`WEB_MAX_FILE_MB` changes it) |
+| Playlists | No limit | 50 videos per link |
+| History and saved links | Kept permanently | Private to each visit, or permanent with `APP_PASSWORD` and TiDB |
+| Cookies | Browser cookies or a cookies.txt path | Upload a cookies.txt, kept for the visit only |
+| YouTube | Works | Often blocked, because YouTube distrusts cloud servers |
+
+To put it online, follow **[DEPLOY.md](DEPLOY.md)**.
+
+---
+
 ## 🚀 Quick Start (3 steps)
 
 1. **Paste** a video, song, playlist, or image link into the box.
@@ -73,6 +90,8 @@ OmniStream/
 │   ├── errors.py           # Structured error taxonomy & diagnostic mapper
 │   ├── system.py           # Dependency checks (FFmpeg, Node.js, network status, TiDB health)
 │   ├── instagram_scraper.py# Cookie-free & session Instagram Reel extractor
+│   ├── runtime.py          # PC or web mode, and the web safety rules
+│   ├── library.py          # Permanent or per-visit history & saved links
 │   └── ui.py               # Glassmorphism styling & Streamlit UI helpers
 ├── tests/                  # Automated pytest test suite
 │   ├── conftest.py
@@ -89,7 +108,8 @@ OmniStream/
 │   └── test_validators.py
 ├── .env.example            # Safe template for TiDB Cloud credentials
 ├── requirements.txt        # Python package requirements (pure web/backend)
-├── packages.txt            # System dependencies for Streamlit Cloud (FFmpeg, Node.js)
+├── packages.txt            # System dependencies for Streamlit Cloud (FFmpeg, Chromium)
+├── DEPLOY.md               # How to put the app online
 ├── Dockerfile              # Production Docker image configuration
 └── README.md
 ```

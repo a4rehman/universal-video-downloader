@@ -6,5 +6,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && python -m playwright install --with-deps chromium
 COPY . .
+# A container is a server, so visitors get the safe web rules. For private use on
+# your own machine, run it with:  -e OMNISTREAM_MODE=pc
+ENV OMNISTREAM_MODE=web
 EXPOSE 8501
 CMD ["streamlit", "run", "app.py", "--server.port", "8501", "--server.address", "0.0.0.0"]

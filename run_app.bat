@@ -24,5 +24,7 @@ if not exist "%PY%" (
     "%PY%" -m playwright install chromium
 )
 
+rem Full PC version: any folder, any file size, permanent history.
+set "OMNISTREAM_MODE=pc"
 "%PY%" -m streamlit run app.py
 pause

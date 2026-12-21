@@ -22,6 +22,7 @@ from .media import MediaMetadata, PlaylistItem
 from .errors import InvalidURLError, ExtractorError
 from .system import resolve_js_runtime
 from .cookies import apply_cookie_opts, COOKIES_TXT_HELP
+from .runtime import check_url_allowed
 from .instagram_scraper import InstagramReelsScraper
 
 
@@ -753,6 +754,7 @@ def extract_media_info(
         raise InvalidURLError(f"Invalid URL syntax: '{url}'")
 
     url = normalize_media_url(url.strip())
+    check_url_allowed(url)
     platform = detect_platform(url)
 
     # Check for direct image URLs

@@ -6,6 +6,8 @@ Converts technical exceptions into user-friendly diagnostic messages and categor
 from enum import Enum
 from typing import Tuple, Dict, Any, Optional
 
+from .runtime import WEB_LIMIT_MARKER, is_web_mode
+
 
 class ErrorCategory(str, Enum):
     INVALID_URL = "INVALID_URL"
@@ -80,7 +82,38 @@ class RateLimitError(OmniStreamError):
         super().__init__(message, ErrorCategory.RATE_LIMIT, details)
 
 
+WEB_BLOCKED_TIP = (
+    "Many sites, YouTube above all, block cloud servers like this one. "
+    "Download this link with OmniStream on your PC instead. Uploading a cookies.txt "
+    "file in Settings sometimes helps too."
+)
+
+
 def map_exception_to_user_message(err: Exception) -> Dict[str, Any]:
+    """Explains an error, with advice that fits where the app is running."""
+    text = str(err)
+    if WEB_LIMIT_MARKER in text:
+        reason = text.split(WEB_LIMIT_MARKER, 1)[1].strip()
+        return {
+            "category": ErrorCategory.PERMISSION_ERROR,
+            "title": "Not possible on the web version",
+            "user_message": reason[:1].upper() + reason[1:],
+            "tip": "OmniStream on your own PC does not have this limit.",
+            "technical_details": text,
+        }
+
+    info = _explain_error(err)
+    if is_web_mode():
+        low = text.lower()
+        if (
+            info["category"] in (ErrorCategory.RATE_LIMIT, ErrorCategory.PERMISSION_ERROR)
+            or any(k in low for k in ("403", "429", "login", "log in", "cookies"))
+        ):
+            info["tip"] = WEB_BLOCKED_TIP
+    return info
+
+
+def _explain_error(err: Exception) -> Dict[str, Any]:
     """
     Transforms raw technical exceptions into clean user-friendly diagnostic objects.
     Returns dict with keys: category, title, user_message, tip, technical_details.

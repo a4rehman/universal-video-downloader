@@ -3,6 +3,7 @@ Core Downloader Service for OmniStream using yt-dlp & FFmpeg.
 """
 
 import os
+import shutil
 import subprocess
 import time
 import requests
@@ -27,6 +28,7 @@ from .extractor import DESKTOP_USER_AGENT
 from .system import get_ffmpeg_location, has_ffmpeg, resolve_js_runtime
 from .filesystem import cleanup_stream_artifacts, is_stream_artifact
 from .cookies import apply_cookie_opts
+from . import runtime
 
 YOUTUBE_CLIENT_CHAINS = [
     ['visionos', 'web_embedded'],
@@ -311,6 +313,51 @@ def build_output_template(options: AdvancedOptions) -> str:
 
 def download_media(
     url: str,
+    media_type: str,
+    quality_key: str,
+    output_dir: str,
+    audio_codec: str = "MP3",
+    audio_quality: str = "192 kbps",
+    options: Optional[AdvancedOptions] = None,
+    cookies_browser: Optional[str] = None,
+    cookies_file: Optional[str] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancel_event: Optional[Any] = None,
+) -> Tuple[bool, str]:
+    """
+    Downloads one item and returns (success: bool, file_path_or_error: str).
+
+    On the web this also applies the shared-server rules from runtime.py.
+    """
+    args = (audio_codec, audio_quality, options, cookies_browser, cookies_file,
+            progress_callback, cancel_event)
+    if not runtime.is_web_mode():
+        return _download_media(url, media_type, quality_key, output_dir, *args)
+
+    job_dir = None
+    success = False
+    try:
+        runtime.check_url_allowed(url)
+        with runtime.download_slot(cancel_event):
+            job_dir = runtime.new_job_dir(output_dir)
+            success, result = _download_media(url, media_type, quality_key, job_dir, *args)
+            if success:
+                try:
+                    # Catches files whose size the site did not announce.
+                    runtime.check_file_size(os.path.getsize(result))
+                except runtime.WebLimitError:
+                    success = False
+                    raise
+            return success, result
+    except runtime.WebLimitError as exc:
+        return False, str(exc)
+    finally:
+        if job_dir and not success:
+            shutil.rmtree(job_dir, ignore_errors=True)
+
+
+def _download_media(
+    url: str,
     media_type: str,  # "Video", "Audio", "Image"
     quality_key: str,  # "Best Available", "1080p", etc.
     output_dir: str,
@@ -348,6 +395,8 @@ def download_media(
     def internal_progress_hook(d):
         if cancel_event and getattr(cancel_event, "is_set", lambda: False)():
             raise Exception("Download cancelled by user.")
+        # Stops an oversized web download early. No effect on a PC.
+        runtime.check_file_size(max(d.get('downloaded_bytes') or 0, d.get('total_bytes') or 0))
         if progress_callback:
             try:
                 progress_callback(d)
@@ -564,6 +613,7 @@ def download_direct_image(
                     continue
                 f.write(chunk)
                 downloaded += len(chunk)
+                runtime.check_file_size(max(downloaded, total_len))
 
                 if progress_callback and total_len:
                     percent_str = f"{(downloaded / float(total_len)) * 100:.1f}%"
