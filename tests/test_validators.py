@@ -1,5 +1,18 @@
-import pytest
-from src.validators import is_valid_url, detect_platform, sanitize_filename, is_safe_path
+from src.validators import (
+    is_valid_url,
+    detect_platform,
+    sanitize_filename,
+    is_safe_path,
+    normalize_media_url,
+)
+
+
+def test_normalize_media_url():
+    assert normalize_media_url("https://www.youtube.com/show/VLPLcdqZTZHraLM?sbp=QAE%3D") == "https://www.youtube.com/playlist?list=PLcdqZTZHraLM"
+    assert normalize_media_url("https://www.youtube.com/show/PL12345") == "https://www.youtube.com/playlist?list=PL12345"
+    assert normalize_media_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert normalize_media_url("") == ""
+    assert normalize_media_url(None) == ""
 
 
 def test_is_valid_url():

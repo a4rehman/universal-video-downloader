@@ -1,5 +1,8 @@
 streamlit
-yt-dlp[default]>=2026.08
+# yt-dlp needs Python 3.11+ and a modern JavaScript runtime for YouTube.
+# The "deno" extra installs Deno inside the venv, so YouTube works without
+# installing Node.js (yt-dlp ignores Node older than v22).
+yt-dlp[default,deno]>=2026.10
 requests
 Pillow
 pytest
@@ -13,3 +16,4 @@ pymysql>=1.1.0
 cryptography>=42.0.0
 # Headless browser engine for JavaScript-rendered public social media profiles (e.g. Instagram Reels)
 playwright>=1.40.0
+# After installing, also run once:  python -m playwright install chromium

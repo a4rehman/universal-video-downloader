@@ -2,6 +2,7 @@
 Download Queue Manager and Concurrent Job Dispatcher for OmniStream.
 """
 
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -12,26 +13,49 @@ from .downloader import download_media
 from .history import add_history_record
 from .errors import map_exception_to_user_message
 from .filesystem import format_bytes, get_default_download_directory
+from .validators import sanitize_filename
+
+# Upper bound on worker threads. The number of downloads that actually run at
+# the same time is `max_concurrency`, which can be changed while the app runs.
+MAX_WORKER_THREADS = 8
+
+ACTIVE_STATUSES = (JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.PROCESSING)
 
 
 class QueueManager:
     """
     Thread-safe Queue Manager governing media download tasks.
     """
-    def __init__(self, max_concurrency: int = 3, cookies_browser: Optional[str] = None,
+    def __init__(self, max_concurrency: int = 2, cookies_browser: Optional[str] = None,
                  cookies_file: Optional[str] = None):
-        self.max_concurrency = max_concurrency
+        self.max_concurrency = self._clamp_concurrency(max_concurrency)
         self.cookies_browser = cookies_browser
         self.cookies_file = cookies_file
         self.jobs: Dict[str, DownloadJob] = {}
-        self.lock = threading.Lock()
+        # Re-entrant: cancel_job() is called from remove_job() while the lock is
+        # already held. A plain Lock deadlocked there and froze every download.
+        self.lock = threading.RLock()
         self.cancel_events: Dict[str, threading.Event] = {}
-        self.executor = ThreadPoolExecutor(max_workers=max_concurrency, thread_name_prefix="omnistream_worker")
+        # The executor size is fixed, so the real concurrency limit is enforced
+        # with this condition. That lets the Settings slider take effect live.
+        self._slot_cond = threading.Condition()
+        self._active_count = 0
+        self._running_ids: set = set()
+        self.executor = ThreadPoolExecutor(max_workers=MAX_WORKER_THREADS, thread_name_prefix="omnistream_worker")
         self.listeners: List[Callable[[DownloadJob], None]] = []
 
+    @staticmethod
+    def _clamp_concurrency(value: Any) -> int:
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            value = 2
+        return max(1, min(MAX_WORKER_THREADS, value))
+
     def set_concurrency(self, max_concurrency: int):
-        with self.lock:
-            self.max_concurrency = max_concurrency
+        with self._slot_cond:
+            self.max_concurrency = self._clamp_concurrency(max_concurrency)
+            self._slot_cond.notify_all()
 
     def set_cookies(self, cookies_browser: Optional[str] = None,
                     cookies_file: Optional[str] = None):
@@ -75,7 +99,7 @@ class QueueManager:
         with self.lock:
             # Check for existing active job for the exact same URL to prevent duplicates
             for existing_job in self.jobs.values():
-                if existing_job.url == url and existing_job.status in (JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.PROCESSING):
+                if existing_job.url == url and existing_job.status in ACTIVE_STATUSES:
                     return existing_job
 
             job = DownloadJob(
@@ -125,21 +149,63 @@ class QueueManager:
             if limit and limit > 0:
                 entries = entries[:limit]
 
-            return [
-                self.add_job(
+            # Detect if this is a collection of shows/playlists or a single playlist
+            is_shows_collection = any("list=" in p.url for p in (meta.playlist_items or [])) and (meta.platform == "YouTube")
+
+            jobs = []
+            for entry in entries:
+                # If this entry is itself a playlist/show, expand its episodes into jobs
+                if "list=" in entry.url:
+                    try:
+                        from .extractor import extract_media_info
+                        sub_meta = extract_media_info(
+                            entry.url,
+                            cookies_browser=self.cookies_browser,
+                            cookies_file=self.cookies_file,
+                        )
+                        if sub_meta and sub_meta.playlist_items:
+                            show_prefix = entry.title.split(" (")[0].strip()
+                            show_folder = sanitize_filename(show_prefix, fallback="Show")
+                            show_dir = os.path.join(output_dir, show_folder)
+                            os.makedirs(show_dir, exist_ok=True)
+                            for sub_item in sub_meta.playlist_items:
+                                jobs.append(self.add_job(
+                                    url=sub_item.url,
+                                    title=f"{show_prefix} - {sub_item.title}",
+                                    media_type=media_type,
+                                    quality_key=quality_key,
+                                    audio_codec=audio_codec,
+                                    audio_quality=audio_quality,
+                                    output_dir=show_dir,
+                                    options=options,
+                                    thumbnail=sub_item.thumbnail or entry.thumbnail or meta.thumbnail,
+                                    platform=meta.platform,
+                                ))
+                            continue
+                    except Exception:
+                        pass
+
+                # If this is a single playlist of videos, save each episode into the playlist folder
+                entry_output_dir = output_dir
+                if not is_shows_collection and meta.playlist_title:
+                    clean_folder = sanitize_filename(meta.playlist_title.split(" (")[0].strip(), fallback="Playlist")
+                    if clean_folder and clean_folder.lower() not in ("playlist", "videos"):
+                        entry_output_dir = os.path.join(output_dir, clean_folder)
+                        os.makedirs(entry_output_dir, exist_ok=True)
+
+                jobs.append(self.add_job(
                     url=entry.url,
                     title=entry.title,
                     media_type=media_type,
                     quality_key=quality_key,
                     audio_codec=audio_codec,
                     audio_quality=audio_quality,
-                    output_dir=output_dir,
+                    output_dir=entry_output_dir,
                     options=options,
                     thumbnail=entry.thumbnail or meta.thumbnail,
                     platform=meta.platform,
-                )
-                for entry in entries
-            ]
+                ))
+            return jobs
 
         # Single media item
         return [self.add_job(
@@ -157,21 +223,60 @@ class QueueManager:
 
     def _run_job(self, job: DownloadJob):
         with self.lock:
+            # A queued job may have been cancelled before a worker picked it up.
+            if job.status == JobStatus.CANCELLED:
+                return
+            self._running_ids.add(job.job_id)
+            cancel_evt = self.cancel_events.get(job.job_id)
+
+        try:
+            # Wait for a free download slot (respects the live concurrency setting).
+            with self._slot_cond:
+                while self._active_count >= self.max_concurrency:
+                    if cancel_evt is not None and cancel_evt.is_set():
+                        return
+                    self._slot_cond.wait(timeout=0.5)
+                self._active_count += 1
+            try:
+                self._execute_job(job, cancel_evt)
+            finally:
+                with self._slot_cond:
+                    self._active_count -= 1
+                    self._slot_cond.notify_all()
+        finally:
+            with self.lock:
+                self._running_ids.discard(job.job_id)
+
+    def _execute_job(self, job: DownloadJob, cancel_evt: Optional[threading.Event]):
+        with self.lock:
+            if job.status == JobStatus.CANCELLED or (cancel_evt is not None and cancel_evt.is_set()):
+                return
             job.status = JobStatus.DOWNLOADING
 
         self._notify(job)
-        cancel_evt = self.cancel_events.get(job.job_id)
+        stage_tracker = {"stage": "video"}
 
         def progress_hook(d):
             if d.get('status') == 'downloading':
                 with self.lock:
                     job.status = JobStatus.DOWNLOADING
                     p_str = d.get('_percent_str', '0%').strip()
-                    job.percent_str = p_str
                     try:
-                        job.progress = float(p_str.replace('%', '')) / 100.0
+                        raw_pct = float(p_str.replace('%', ''))
+                        fname = str(d.get('filename') or "")
+                        # Detect transition when yt-dlp finishes video stream and starts audio stream
+                        if any(token in fname for token in ('.f251.', '.f140.', '.m4a', '.webm', 'audio')) and '.f' in fname:
+                            stage_tracker["stage"] = "audio"
+
+                        if stage_tracker["stage"] == "audio":
+                            job.progress = min(0.98, 0.85 + (raw_pct / 100.0) * 0.13)
+                            job.percent_str = f"{int(job.progress * 100)}% (Audio)"
+                        else:
+                            job.progress = min(0.85, (raw_pct / 100.0) * 0.85)
+                            job.percent_str = f"{int(job.progress * 100)}% (Video)"
                     except Exception:
-                        pass
+                        job.percent_str = p_str
+
                     job.speed_str = d.get('_speed_str', 'N/A')
                     job.eta_str = d.get('_eta_str', 'N/A')
                     job.downloaded_bytes = d.get('downloaded_bytes', 0) or 0
@@ -180,8 +285,14 @@ class QueueManager:
             elif d.get('status') == 'finished':
                 with self.lock:
                     job.status = JobStatus.PROCESSING
-                    job.progress = 1.0
-                    job.percent_str = "100%"
+                    job.progress = 0.99
+                    job.percent_str = "Merging Video & Audio (FFmpeg)..."
+                self._notify(job)
+            elif d.get('status') == 'processing':
+                with self.lock:
+                    job.status = JobStatus.PROCESSING
+                    job.progress = 0.99
+                    job.percent_str = d.get('message') or "Finishing up..."
                 self._notify(job)
 
         try:
@@ -236,18 +347,40 @@ class QueueManager:
             if job_id in self.cancel_events:
                 self.cancel_events[job_id].set()
             job = self.jobs.get(job_id)
-            if job and job.status in (JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.PROCESSING):
+            if job and job.status in ACTIVE_STATUSES:
                 job.status = JobStatus.CANCELLED
                 self._notify(job)
                 return True
         return False
+
+    def cancel_all(self) -> int:
+        """Cancels every queued or running job. Returns the number stopped."""
+        cancelled_jobs = []
+        with self.lock:
+            for job_id, job in self.jobs.items():
+                if job.status in ACTIVE_STATUSES:
+                    event = self.cancel_events.get(job_id)
+                    if event:
+                        event.set()
+                    job.status = JobStatus.CANCELLED
+                    cancelled_jobs.append(job)
+
+        for job in cancelled_jobs:
+            self._notify(job)
+        return len(cancelled_jobs)
 
     def retry_job(self, job_id: str) -> bool:
         with self.lock:
             job = self.jobs.get(job_id)
             if not job:
                 return False
+            # Never start a second worker on a job that is still running (for
+            # example right after "Stop", while yt-dlp is still shutting down).
+            if job.status in ACTIVE_STATUSES or job_id in self._running_ids:
+                return False
             job.status = JobStatus.QUEUED
+            job.result_file = None
+            job.finished_at = None
             job.progress = 0.0
             job.percent_str = "0%"
             job.error_info = None

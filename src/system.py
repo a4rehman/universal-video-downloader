@@ -151,47 +151,90 @@ def check_nodejs() -> bool:
 
 _JS_RUNTIME_CACHE: Dict[str, Any] = {}
 
-# Extra install locations, because Node is frequently installed but absent from
-# the PATH of a GUI launched from Explorer.
+# Extra install locations, because runtimes are frequently installed but absent
+# from the PATH of an app launched from Explorer or a .bat file.
 _JS_EXTRA_PATHS: Dict[str, list] = {
+    "deno": [
+        r"%USERPROFILE%\.deno\bin\deno.exe",
+        os.path.join("~", ".deno", "bin", "deno"),
+    ],
     "node": [
         r"C:\Program Files\nodejs\node.exe",
         r"C:\Program Files (x86)\nodejs\node.exe",
     ],
-    "bun": [r"C:\Users\%USERNAME%\.bun\bin\bun.exe"],
+    "bun": [
+        r"%USERPROFILE%\.bun\bin\bun.exe",
+        os.path.join("~", ".bun", "bin", "bun"),
+    ],
 }
+
+
+def _find_js_runtime_exe(name: str) -> Optional[str]:
+    """Locates one JS runtime executable, or returns None."""
+    if name == "deno":
+        # `pip install yt-dlp[deno]` ships Deno inside the venv. It is not on
+        # PATH unless the venv is activated, so ask the package directly.
+        try:
+            import deno as _deno_pkg  # type: ignore
+
+            candidate = _deno_pkg.find_deno_bin()
+            if candidate and os.path.isfile(candidate):
+                return candidate
+        except Exception:
+            pass
+
+    # The interpreter's own Scripts/bin folder (venv or pipx installs).
+    try:
+        import sysconfig
+
+        scripts_dir = sysconfig.get_path("scripts")
+        if scripts_dir:
+            for exe_name in (name + ".exe", name):
+                candidate = os.path.join(scripts_dir, exe_name)
+                if os.path.isfile(candidate):
+                    return candidate
+    except Exception:
+        pass
+
+    exe = shutil.which(name)
+    if not exe and name == "node":
+        exe = shutil.which("nodejs")
+    if exe:
+        return exe
+
+    for candidate in _JS_EXTRA_PATHS.get(name, []):
+        path = os.path.expanduser(os.path.expandvars(candidate))
+        if os.path.isfile(path):
+            return path
+    return None
 
 
 def resolve_js_runtime() -> Optional[Dict[str, Dict[str, Any]]]:
     """
-    Finds a JavaScript runtime yt-dlp can use to solve YouTube's `n`/`sig` challenge.
+    Finds the JavaScript runtimes yt-dlp can use to solve YouTube's `n`/`sig` challenge.
 
     yt-dlp only enables Deno out of the box. If Deno is missing but Node (or
     Bun/quickjs) is installed, every YouTube video can fail with
-    "This video is not available" because the challenge is never solved. This
-    returns yt-dlp's `js_runtimes` mapping, e.g. {'node': {'path': ...}},
-    or None when no runtime is installed.
+    "This video is not available" because the challenge is never solved.
+
+    Returns yt-dlp's `js_runtimes` mapping with every runtime found, in
+    priority order, e.g. {'deno': {'path': ...}, 'node': {'path': ...}}.
+    yt-dlp uses the first one that meets its minimum version (for example
+    Node 22+), so an outdated Node no longer hides a working Deno.
+    Returns None when no runtime is installed.
     """
     if "result" in _JS_RUNTIME_CACHE:
         return _JS_RUNTIME_CACHE["result"]
 
+    found: Dict[str, Dict[str, Any]] = {}
     # Order matters: deno is yt-dlp's preferred/default runtime.
     for name in ("deno", "node", "bun", "quickjs"):
-        exe = shutil.which(name)
-        if not exe:
-            exe = shutil.which("nodejs" if name == "node" else name)
-        if not exe:
-            for candidate in _JS_EXTRA_PATHS.get(name, []):
-                path = os.path.expandvars(candidate)
-                if os.path.isfile(path):
-                    exe = path
-                    break
+        exe = _find_js_runtime_exe(name)
         if exe:
-            _JS_RUNTIME_CACHE["result"] = {name: {"path": exe}}
-            return _JS_RUNTIME_CACHE["result"]
+            found[name] = {"path": exe}
 
-    _JS_RUNTIME_CACHE["result"] = None
-    return None
+    _JS_RUNTIME_CACHE["result"] = found or None
+    return _JS_RUNTIME_CACHE["result"]
 
 
 def get_ytdlp_version() -> str:
@@ -214,7 +257,7 @@ def get_system_status() -> Dict[str, Any]:
     has_ffmpeg = bool(ffmpeg_path)
     bundled = has_ffmpeg and shutil.which("ffmpeg") is None
     has_ffprobe = check_ffprobe()
-    has_node = check_nodejs()
+    has_node = check_nodejs() or bool(resolve_js_runtime())
     online = is_network_online()
     ytdlp_ver = get_ytdlp_version()
 

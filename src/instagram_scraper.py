@@ -160,6 +160,10 @@ class InstagramReelsScraper:
 
         target_url = f"https://www.instagram.com/{username}/reels/"
         items: List[Dict[str, Any]] = []
+        # Defined before the browser starts: if Chromium is missing or fails to
+        # launch, the final `return` must still work instead of raising
+        # UnboundLocalError and skipping the remaining fallbacks.
+        target_limit = max_reels if max_reels and max_reels > 0 else 2000
 
         # JS snippet executed after each scroll to collect all reel links
         # currently in the DOM.  Kept as a constant to avoid re-parsing.
@@ -194,22 +198,40 @@ class InstagramReelsScraper:
         }"""
 
         playwright_cookies = []
-        if self.cookies_file and os.path.exists(self.cookies_file):
+        from src.cookies import resolve_cookies_file
+        cookies_path = resolve_cookies_file(self.cookies_file)
+        if cookies_path:
             try:
-                with open(self.cookies_file, "r", encoding="utf-8", errors="ignore") as f:
+                with open(cookies_path, "r", encoding="utf-8", errors="ignore") as f:
                     for line in f:
                         line = line.strip()
+                        # Netscape cookie files mark HttpOnly cookies (including
+                        # Instagram's "sessionid" login cookie) with a
+                        # "#HttpOnly_" prefix. They are real cookies, not comments.
+                        http_only = False
+                        if line.startswith("#HttpOnly_"):
+                            line = line[len("#HttpOnly_"):]
+                            http_only = True
                         if not line or line.startswith("#"):
                             continue
                         parts = line.split("\t")
                         if len(parts) >= 7 and "instagram.com" in parts[0]:
                             domain_val = parts[0]
-                            playwright_cookies.append({
+                            cookie = {
                                 "name": parts[5],
                                 "value": parts[6],
                                 "domain": domain_val if domain_val.startswith(".") else f".{domain_val}",
-                                "path": parts[2],
-                            })
+                                "path": parts[2] or "/",
+                                "httpOnly": http_only,
+                                "secure": parts[3].upper() == "TRUE",
+                            }
+                            try:
+                                expires = int(parts[4])
+                                if expires > 0:
+                                    cookie["expires"] = expires
+                            except ValueError:
+                                pass
+                            playwright_cookies.append(cookie)
             except Exception:
                 pass
 
@@ -239,11 +261,6 @@ class InstagramReelsScraper:
                 page.wait_for_timeout(2000)
 
                 # Instagram lazy-loads reels on scroll.
-                if not max_reels or max_reels <= 0:
-                    target_limit = 2000
-                else:
-                    target_limit = max_reels
-
                 # For very large profiles we need more scrolls.
                 # Instagram loads ~6-12 reels per batch, so 1200 reels ≈ 120-200 batches.
                 max_scrolls = max(10, min(1500, (target_limit // 2) + 20))
@@ -335,6 +352,11 @@ class InstagramReelsScraper:
                 browser.close()
         except Exception as e:
             self.last_error = str(e)
+            if "executable doesn't exist" in self.last_error.lower() or "playwright install" in self.last_error.lower():
+                self.last_error = (
+                    "The headless browser used for Instagram profiles is not installed. "
+                    "Run: python -m playwright install chromium"
+                )
 
         return items[:target_limit]
 
@@ -343,11 +365,18 @@ class InstagramReelsScraper:
         import yt_dlp
         from src.cookies import apply_cookie_opts
 
+        class _QuietLogger:
+            def debug(self, msg: str) -> None: pass
+            def info(self, msg: str) -> None: pass
+            def warning(self, msg: str) -> None: pass
+            def error(self, msg: str) -> None: pass
+
         ydl_opts = {
             'extract_flat': 'in_playlist',
             'skip_download': True,
             'quiet': True,
             'no_warnings': True,
+            'logger': _QuietLogger(),
             'ignoreerrors': True,
             'playlistend': max_reels,
             'socket_timeout': 30,

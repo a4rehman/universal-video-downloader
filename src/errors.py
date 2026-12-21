@@ -141,6 +141,19 @@ def map_exception_to_user_message(err: Exception) -> Dict[str, Any]:
             "technical_details": tech,
         }
 
+    if (
+        "not available in your country" in raw_lower
+        or "not made this video available in your country" in raw_lower
+        or "available in your country" in raw_lower
+    ):
+        return {
+            "category": ErrorCategory.EXTRACTOR_ERROR,
+            "title": "Not Available in Your Country",
+            "user_message": "This video is blocked in your region.",
+            "tip": "Use a VPN/proxy, or skip this video and download the rest.",
+            "technical_details": tech,
+        }
+
     if cat == ErrorCategory.PERMISSION_ERROR or "permission denied" in raw_lower or "access is denied" in raw_lower:
         return {
             "category": ErrorCategory.PERMISSION_ERROR,

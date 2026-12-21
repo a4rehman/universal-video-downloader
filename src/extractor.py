@@ -3,11 +3,20 @@ URL Analysis and Metadata Extractor Service for OmniStream.
 Extracts media titles, thumbnails, available resolutions, playlists, and subtitles using yt-dlp.
 """
 
+import json
 import re
+import urllib.request
 from urllib.parse import urlparse
 import yt_dlp
 from typing import Dict, Any, List, Optional
-from .validators import is_valid_url, detect_platform, is_instagram_collection_url, classify_instagram_url, InstagramURLType
+from .validators import (
+    is_valid_url,
+    detect_platform,
+    is_instagram_collection_url,
+    classify_instagram_url,
+    InstagramURLType,
+    normalize_media_url,
+)
 from .formats import filter_available_resolutions
 from .media import MediaMetadata, PlaylistItem
 from .errors import InvalidURLError, ExtractorError
@@ -30,7 +39,7 @@ YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 # YouTube URL shapes that point at a collection rather than a single video.
 # Note "/watch" is deliberately absent: a plain watch?v=... link is one video.
 CHANNEL_URL_MARKERS = (
-    "/channel/", "/c/", "/user/", "/@", "/shorts", "/playlist",
+    "/channel/", "/c/", "/user/", "/@", "/shorts", "/playlist", "/shows", "/show/",
 )
 
 # Instagram URL patterns that point at a collection (profile or reels listing)
@@ -208,6 +217,7 @@ def _build_ydl_opts(
         'skip_download': True,
         'quiet': True,
         'no_warnings': True,
+        'logger': _QuietLogger(),
         'nocheckcertificate': True,
         # Kept False so the real extractor error (rather than a generic
         # "empty metadata") is surfaced to the user.
@@ -228,7 +238,8 @@ def _build_ydl_opts(
     if platform == "YouTube":
         js_runtime = resolve_js_runtime()
         if js_runtime:
-            ydl_opts['js_runtimes'] = js_runtime
+            # Copy: yt-dlp edits this dict in place, and the detected value is cached.
+            ydl_opts['js_runtimes'] = {k: dict(v or {}) for k, v in js_runtime.items()}
             ydl_opts['remote_components'] = {'ejs:github'}
 
         youtube_args = ydl_opts.setdefault('extractor_args', {}).setdefault('youtube', {})
@@ -373,6 +384,179 @@ def _extract_channel_tabs(
     return None
 
 
+def is_youtube_shows_url(url: str) -> bool:
+    """Returns True if the URL points at a YouTube channel's /shows tab."""
+    if not url or not isinstance(url, str):
+        return False
+    low = url.lower()
+    return ("youtube.com" in low or "youtu.be" in low) and ("/shows" in low or low.rstrip("/").endswith("/shows"))
+
+
+def extract_youtube_shows(
+    url: str,
+    playlist_limit: Optional[int] = None,
+    cookies_browser: Optional[str] = None,
+    cookies_file: Optional[str] = None,
+) -> Optional[MediaMetadata]:
+    """
+    Extracts shows (which are playlists of episodes) from a YouTube channel's /shows tab.
+    yt-dlp's tab extractor does not support LOCKUP_CONTENT_TYPE_SHOW / gridShowRenderer,
+    returning 0 items. This direct extractor parses the channel's shows tab JSON reliably.
+    """
+    headers = {
+        "User-Agent": DESKTOP_USER_AGENT,
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+    m = re.search(r"var ytInitialData\s*=\s*({.+?});</script>", html)
+    if not m:
+        m = re.search(r"window\[\"ytInitialData\"\]\s*=\s*({.+?});</script>", html)
+    if not m:
+        return None
+
+    try:
+        data = json.loads(m.group(1))
+    except Exception:
+        return None
+
+    channel_name = None
+    try:
+        channel_name = data.get("metadata", {}).get("channelMetadataRenderer", {}).get("title")
+    except Exception:
+        pass
+    if not channel_name:
+        channel_name = _youtube_handle(url) or "YouTube Channel"
+
+    shows_tab = None
+    try:
+        tabs = data.get("contents", {}).get("twoColumnBrowseResultsRenderer", {}).get("tabs", [])
+        for tab in tabs:
+            t = tab.get("tabRenderer", {})
+            title = t.get("title", "")
+            if title.lower() == "shows" or t.get("selected"):
+                shows_tab = t
+                if title.lower() == "shows":
+                    break
+    except Exception:
+        pass
+
+    if not shows_tab:
+        return None
+
+    contents = shows_tab.get("content", {}).get("richGridRenderer", {}).get("contents", [])
+    playlist_items: List[PlaylistItem] = []
+
+    for c in contents:
+        renderer = c.get("richItemRenderer", {}).get("content", {})
+        show = renderer.get("gridShowRenderer", {})
+        if not show:
+            continue
+
+        title = show.get("title", {}).get("simpleText")
+        if not title:
+            title = "".join(r.get("text", "") for r in show.get("title", {}).get("runs", []))
+        if not title:
+            title = f"Show {len(playlist_items) + 1}"
+
+        nav = show.get("navigationEndpoint", {})
+        browse_id = nav.get("browseEndpoint", {}).get("browseId", "")
+        playlist_id = browse_id
+        if playlist_id.startswith("VL"):
+            playlist_id = playlist_id[2:]
+
+        if not playlist_id:
+            web_url = nav.get("commandMetadata", {}).get("webCommandMetadata", {}).get("url", "")
+            m_pl = re.search(r"(?:list=|/show/(?:VL)?)([A-Za-z0-9_-]+)", web_url)
+            if m_pl:
+                playlist_id = m_pl.group(1)
+
+        if not playlist_id:
+            continue
+
+        playlist_url = f"https://www.youtube.com/playlist?list={playlist_id}"
+
+        thumbs = show.get("thumbnailRenderer", {}).get("showCustomThumbnailRenderer", {}).get("thumbnail", {}).get("thumbnails", [])
+        thumb = thumbs[-1].get("url") if thumbs else None
+
+        episodes_str = ""
+        for overlay in show.get("thumbnailOverlays", []):
+            panel = overlay.get("thumbnailOverlayBottomPanelRenderer", {})
+            runs = panel.get("text", {}).get("runs", [])
+            episodes_str = "".join(r.get("text", "") for r in runs).strip()
+
+        display_title = f"{title} ({episodes_str})" if episodes_str else title
+
+        playlist_items.append(PlaylistItem(
+            url=playlist_url,
+            title=display_title,
+            index=len(playlist_items) + 1,
+            thumbnail=thumb,
+            selected=True,
+        ))
+
+        if playlist_limit and len(playlist_items) >= playlist_limit:
+            break
+
+    if not playlist_items:
+        return None
+
+    header_title = f"{channel_name} - Shows"
+    first_thumb = playlist_items[0].thumbnail if playlist_items else None
+
+    return MediaMetadata(
+        url=url,
+        title=header_title,
+        thumbnail=first_thumb,
+        uploader=channel_name,
+        platform="YouTube",
+        is_playlist=True,
+        playlist_title=header_title,
+        playlist_count=len(playlist_items),
+        playlist_items=playlist_items,
+    )
+
+
+# YouTube errors that no other player client can fix. Retrying them with the
+# remaining client chains only makes the user wait four times as long.
+_FATAL_YOUTUBE_MARKERS = (
+    "video unavailable",
+    "has been removed",
+    "removed by the uploader",
+    "private video",
+    "members-only",
+    "this account has been terminated",
+    "does not exist",
+    "is not a valid url",
+    "unsupported url",
+)
+
+
+def _is_fatal_youtube_error(err: Any) -> bool:
+    low = str(err or "").lower()
+    return any(marker in low for marker in _FATAL_YOUTUBE_MARKERS)
+
+
+class _QuietLogger:
+    """Custom logger to prevent yt-dlp from dumping raw error traces to stderr."""
+    def debug(self, msg: str) -> None:
+        pass
+
+    def info(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        pass
+
+    def error(self, msg: str) -> None:
+        pass
+
+
 def _build_instagram_ydl_opts(
     url: str,
     playlist_limit: Optional[int],
@@ -385,6 +569,7 @@ def _build_instagram_ydl_opts(
         'skip_download': True,
         'quiet': True,
         'no_warnings': True,
+        'logger': _QuietLogger(),
         'nocheckcertificate': True,
         'ignoreerrors': False,
         'http_headers': {
@@ -421,7 +606,6 @@ def _extract_instagram_reels(
     # If reels_only is True but URL is not a reels listing, convert it
     if reels_only and "/reels/" not in url:
         # Convert profile URL to reels listing URL
-        import re
         match = re.search(r"instagram\.com/([^/?#]+)/?$", url)
         if match:
             username = match.group(1)
@@ -432,7 +616,6 @@ def _extract_instagram_reels(
     extraction_url = url
     if "/reels/" in url:
         # Extract username from /username/reels/ and convert to profile URL
-        import re
         match = re.search(r"instagram\.com/([^/?#]+)/reels/?", url)
         if match:
             username = match.group(1)
@@ -569,7 +752,7 @@ def extract_media_info(
     if not is_valid_url(url):
         raise InvalidURLError(f"Invalid URL syntax: '{url}'")
 
-    url = url.strip()
+    url = normalize_media_url(url.strip())
     platform = detect_platform(url)
 
     # Check for direct image URLs
@@ -581,6 +764,17 @@ def extract_media_info(
             platform="Direct Image",
             available_resolutions=["Original Quality"],
         )
+
+    # Handle YouTube channel /shows tab URLs
+    if platform == "YouTube" and is_youtube_shows_url(url):
+        shows_meta = extract_youtube_shows(
+            url=url,
+            playlist_limit=playlist_limit,
+            cookies_browser=cookies_browser,
+            cookies_file=cookies_file,
+        )
+        if shows_meta is not None:
+            return shows_meta
 
     is_collection = looks_like_collection(url, platform)
 
@@ -769,6 +963,16 @@ def extract_media_info(
                             selected=True,
                         ))
 
+                if is_playlist and not playlist_items and platform == "YouTube" and is_youtube_shows_url(url):
+                    shows_meta = extract_youtube_shows(
+                        url=url,
+                        playlist_limit=playlist_limit,
+                        cookies_browser=cookies_browser,
+                        cookies_file=cookies_file,
+                    )
+                    if shows_meta is not None:
+                        return shows_meta
+
                 # Formats handling
                 raw_formats = info.get("formats") or []
                 available_resolutions = filter_available_resolutions(raw_formats)
@@ -803,6 +1007,8 @@ def extract_media_info(
                 )
         except Exception as e:
             last_err = e
+            if platform == "YouTube" and _is_fatal_youtube_error(e):
+                break
 
     raise ExtractorError(_friendly_error(last_err, url), details=str(last_err))
 
