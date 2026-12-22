@@ -31,8 +31,9 @@ def classify_instagram_url(url: str) -> InstagramURLType:
     if not url or not isinstance(url, str):
         return InstagramURLType.UNKNOWN
     
-    url = url.strip()
-    
+    # Links shared from the app end in "?igsh=...", which is not part of the address.
+    url = re.split(r"[?#]", url.strip(), maxsplit=1)[0]
+
     if INSTAGRAM_REELS_RE.match(url):
         return InstagramURLType.REELS
     if INSTAGRAM_REEL_RE.match(url):

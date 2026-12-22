@@ -2,6 +2,7 @@
 Download Queue Manager and Concurrent Job Dispatcher for OmniStream.
 """
 
+import logging
 import os
 import threading
 import time
@@ -15,6 +16,8 @@ from .runtime import delete_result
 from .errors import map_exception_to_user_message
 from .filesystem import format_bytes, get_default_download_directory
 from .validators import sanitize_filename
+
+logger = logging.getLogger("omnistream.queue")
 
 # Upper bound on worker threads. The number of downloads that actually run at
 # the same time is `max_concurrency`, which can be changed while the app runs.
@@ -265,7 +268,6 @@ class QueueManager:
             job.status = JobStatus.DOWNLOADING
 
         self._notify(job)
-        stage_tracker = {"stage": "video"}
 
         def progress_hook(d):
             if d.get('status') == 'downloading':
@@ -274,12 +276,14 @@ class QueueManager:
                     p_str = d.get('_percent_str', '0%').strip()
                     try:
                         raw_pct = float(p_str.replace('%', ''))
-                        fname = str(d.get('filename') or "")
-                        # Detect transition when yt-dlp finishes video stream and starts audio stream
-                        if any(token in fname for token in ('.f251.', '.f140.', '.m4a', '.webm', 'audio')) and '.f' in fname:
-                            stage_tracker["stage"] = "audio"
+                        # The audio track of a video is a separate, second download.
+                        # Judge by the stream itself: WebM files can be video too.
+                        is_audio_track = (d.get('info_dict') or {}).get('vcodec') == 'none'
 
-                        if stage_tracker["stage"] == "audio":
+                        if job.media_type != "Video":
+                            job.progress = min(0.98, raw_pct / 100.0)
+                            job.percent_str = f"{int(job.progress * 100)}%"
+                        elif is_audio_track:
                             job.progress = min(0.98, 0.85 + (raw_pct / 100.0) * 0.13)
                             job.percent_str = f"{int(job.progress * 100)}% (Audio)"
                         else:
@@ -321,6 +325,9 @@ class QueueManager:
                 cancel_event=cancel_evt,
             )
 
+            if success and not (cancel_evt and cancel_evt.is_set()):
+                self._save_history(job, result)
+
             with self.lock:
                 if cancel_evt and cancel_evt.is_set():
                     job.status = JobStatus.CANCELLED
@@ -328,18 +335,6 @@ class QueueManager:
                     job.status = JobStatus.COMPLETED
                     job.result_file = result
                     job.finished_at = time.time()
-                    size_str = format_bytes(job.downloaded_bytes or (job.total_bytes if job.total_bytes else None))
-                    (self.history_writer or add_history_record)(
-                        url=job.url,
-                        title=job.title,
-                        platform=job.platform,
-                        format_type=job.media_type,
-                        resolution=job.quality_key,
-                        size_str=size_str,
-                        file_path=result,
-                        thumbnail=job.thumbnail,
-                        status="Completed",
-                    )
                 else:
                     job.status = JobStatus.FAILED
                     job.error_info = map_exception_to_user_message(Exception(result))
@@ -352,6 +347,33 @@ class QueueManager:
                 job.finished_at = time.time()
 
         self._notify(job)
+
+    def _save_history(self, job: DownloadJob, file_path: str):
+        """
+        Records a finished download. Runs without the queue lock, because a slow
+        cloud database would otherwise freeze the page and every other download.
+        """
+        try:
+            # The size on disk. The progress counters only cover the last stream,
+            # which for a merged video is just its audio track.
+            size = os.path.getsize(file_path)
+        except OSError:
+            size = job.downloaded_bytes or job.total_bytes or None
+        try:
+            (self.history_writer or add_history_record)(
+                url=job.url,
+                title=job.title,
+                platform=job.platform,
+                format_type=job.media_type,
+                resolution=job.quality_key,
+                size_str=format_bytes(size),
+                file_path=file_path,
+                thumbnail=job.thumbnail,
+                status="Completed",
+            )
+        except Exception:
+            # The file is saved, so a history problem must not mark it as failed.
+            logger.warning("Could not save the download history record", exc_info=True)
 
     def cancel_job(self, job_id: str) -> bool:
         with self.lock:
