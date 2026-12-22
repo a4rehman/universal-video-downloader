@@ -160,6 +160,84 @@ def inject_custom_css():
         .badge-processing { background: #5b21b6; color: #ddd6fe; padding: 3px 8px; border-radius: 6px; font-size: 0.75rem; }
         .badge-completed { background: #065f46; color: #a7f3d0; padding: 3px 8px; border-radius: 6px; font-size: 0.75rem; }
         .badge-failed { background: #991b1b; color: #fecaca; padding: 3px 8px; border-radius: 6px; font-size: 0.75rem; }
+
+        /* Native bordered containers used as glass cards */
+        div[data-testid="stVerticalBlockBorderWrapper"] {
+            background: rgba(15, 23, 42, 0.72) !important;
+            border: 1px solid rgba(129, 140, 248, 0.28) !important;
+            border-radius: 20px !important;
+            padding: 20px !important;
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            box-shadow: 0 15px 35px rgba(0, 0, 0, 0.35);
+            margin-bottom: 18px;
+        }
+
+        /* Simple 3-step guide */
+        .omni-steps {
+            display: flex;
+            justify-content: center;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin: 4px 0 20px;
+        }
+        .omni-step {
+            background: rgba(99, 102, 241, 0.14);
+            border: 1px solid rgba(129, 140, 248, 0.32);
+            color: #c7d2fe;
+            padding: 8px 16px;
+            border-radius: 999px;
+            font-size: 0.92rem;
+            white-space: nowrap;
+        }
+
+        /* Bigger, friendlier primary action */
+        .stButton>button[kind="primary"] {
+            font-size: 1.08rem !important;
+            padding: 14px 26px !important;
+        }
+
+        /* Tabs */
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 8px;
+            margin-bottom: 12px;
+        }
+        .stTabs [data-baseweb="tab"] {
+            background: rgba(15, 23, 42, 0.7);
+            border: 1px solid rgba(129, 140, 248, 0.22);
+            border-radius: 12px;
+            padding: 8px 18px;
+            color: #cbd5e1;
+        }
+        .stTabs [aria-selected="true"] {
+            background: linear-gradient(135deg, #6366f1, #4f46e5) !important;
+            color: #ffffff !important;
+            border-color: transparent !important;
+        }
+
+        /* Text areas match inputs */
+        .stTextArea textarea {
+            background-color: rgba(15, 23, 42, 0.9) !important;
+            color: #ffffff !important;
+            border: 1px solid rgba(99, 102, 241, 0.3) !important;
+            border-radius: 12px !important;
+            padding: 12px 16px !important;
+        }
+
+        /* Sidebar */
+        section[data-testid="stSidebar"] {
+            background: rgba(8, 12, 24, 0.96);
+            border-right: 1px solid rgba(129, 140, 248, 0.16);
+        }
+
+        /* Hide the Streamlit footer for a cleaner look */
+        footer { visibility: hidden; }
+
+        @media (max-width: 700px) {
+            .omni-hero-title { font-size: 2.3rem; }
+            .omni-hero-tagline { font-size: 1rem; }
+            .omni-glass-card { padding: 18px; }
+        }
     </style>
     """, unsafe_allow_html=True)
 

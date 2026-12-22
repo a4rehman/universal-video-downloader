@@ -8,9 +8,53 @@ Powered by `yt-dlp`, `FFmpeg`, and `Streamlit`.
 
 ---
 
+## 💻 On your PC and 🌐 on the web
+
+The same code runs in both places and adapts by itself.
+
+| | On your PC (`run_app.bat`) | On the web (Streamlit Community Cloud) |
+| --- | --- | --- |
+| Where files go | Any folder you choose, such as `D:\movies` | A temporary folder on the server. Click **Save to my device** to keep a file. |
+| File size | No limit | 300 MB per file (`WEB_MAX_FILE_MB` changes it) |
+| Playlists | No limit | 50 videos per link |
+| History and saved links | Kept permanently | Private to each visit, or permanent with `APP_PASSWORD` and TiDB |
+| Cookies | Browser cookies or a cookies.txt path | Upload a cookies.txt, kept for the visit only |
+| YouTube | Works | Often blocked, because YouTube distrusts cloud servers |
+
+To put it online, follow **[DEPLOY.md](DEPLOY.md)**.
+
+---
+
+## 🚀 Quick Start (3 steps)
+
+1. **Paste** a video, song, playlist, or image link into the box.
+2. Click **⬇️ Download** — or **Preview & choose options** if you want a specific quality or format.
+3. When it finishes, click **💾 Save to my device**.
+
+That's it. Every technical setting is optional and tucked away under **Advanced options**.
+
+The app has five simple pages:
+
+| Page | What it does |
+| --- | --- |
+| **⬇️ Download** | Paste one link, or switch to **Many links** for batches. |
+| **📥 My Downloads** | Watch progress, retry, stop, or save finished files. |
+| **📚 Library** | Browse download history and saved links. |
+| **⚙️ Settings** | Change the save folder, defaults, cookies, or optional cloud sync. |
+| **❓ Help** | Plain-language answers to common questions. |
+
+### Tips for faster downloads
+
+- For long dramas or playlists, choose **720p** or **480p**. A 4K episode can be ~700 MB; 720p is often 4–5× smaller.
+- On a slow connection, set **Settings → How many files to download at the same time** to **1 or 2**. More parallel downloads split your bandwidth, so each file finishes later.
+- Use **My Downloads → Stop all** before changing quality, then delete the leftover `.part` files from the playlist folder.
+
+---
+
 ## ✨ Key Features
 
 - 🎬 **Multi-Resolution Video Downloads**: Support for 4K (2160p), 1440p, 1080p, 720p, 480p, 360p, and raw yt-dlp format strings.
+- 🔊 **Playable Everywhere**: Video downloads use MP4 with AAC audio (not Opus-in-MP4), so sound works in Windows Media Player, Movies & TV, phones, and browsers. 1080p is the default for a good balance of quality and speed.
 - 🎵 **High-Fidelity Audio Extraction**: Convert videos into MP3, M4A, WAV, or Opus at 320, 256, 192, or 128 kbps.
 - 🖼️ **Direct Image & Thumbnail Extraction**: Download high-resolution images or embed thumbnails directly into media files.
 - 💬 **Subtitle & Caption Engine**: Download manual or auto-generated SRT/VTT subtitles, or embed them into MP4 files.
@@ -46,6 +90,8 @@ OmniStream/
 │   ├── errors.py           # Structured error taxonomy & diagnostic mapper
 │   ├── system.py           # Dependency checks (FFmpeg, Node.js, network status, TiDB health)
 │   ├── instagram_scraper.py# Cookie-free & session Instagram Reel extractor
+│   ├── runtime.py          # PC or web mode, and the web safety rules
+│   ├── library.py          # Permanent or per-visit history & saved links
 │   └── ui.py               # Glassmorphism styling & Streamlit UI helpers
 ├── tests/                  # Automated pytest test suite
 │   ├── conftest.py
@@ -62,7 +108,8 @@ OmniStream/
 │   └── test_validators.py
 ├── .env.example            # Safe template for TiDB Cloud credentials
 ├── requirements.txt        # Python package requirements (pure web/backend)
-├── packages.txt            # System dependencies for Streamlit Cloud (FFmpeg, Node.js)
+├── packages.txt            # System dependencies for Streamlit Cloud (FFmpeg, Chromium)
+├── DEPLOY.md               # How to put the app online
 ├── Dockerfile              # Production Docker image configuration
 └── README.md
 ```
@@ -73,15 +120,14 @@ OmniStream/
 
 ### Prerequisites
 
-- **Python**: 3.9 or higher
+- **Python**: 3.11 or higher (current yt-dlp no longer installs on 3.9 or 3.10)
 - **FFmpeg**: **Required.** YouTube and most platforms serve video and audio as two separate streams. FFmpeg is what merges them into one playable file. Without it a download lands as an unmerged video-only file plus an audio-only file.
   - `pip install imageio-ffmpeg` — bundles a static build that OmniStream auto-detects. Simplest option.
   - Or install system FFmpeg: **Windows** `winget install ffmpeg`, **macOS** `brew install ffmpeg`, **Linux** `sudo apt install ffmpeg`.
   - OmniStream checks for system FFmpeg first, then falls back to the bundled build. The resolved path is displayed in the app's System Status panel.
-- **JavaScript runtime**: **Recommended for YouTube.** YouTube protects some streams with a signature challenge.
-  - OmniStream auto-detects **Deno, Node, Bun, or quickjs** and registers it with yt-dlp.
-  - Install **Node.js** or **Deno**:
-    **Windows** `winget install OpenJS.NodeJS`, **macOS** `brew install node`, **Linux** `sudo apt install nodejs`.
+- **JavaScript runtime**: **Required for YouTube.** YouTube protects its streams with a signature challenge.
+  - `requirements.txt` installs **Deno** inside the venv (`yt-dlp[deno]`), so nothing else is needed.
+  - OmniStream also detects a system **Deno, Node, Bun, or quickjs**. yt-dlp ignores Node older than **v22**.
 
 ### 1. Clone & Install Dependencies
 
@@ -96,7 +142,11 @@ venv\Scripts\activate
 source venv/bin/activate
 
 pip install -r requirements.txt
+# Headless browser used to list Instagram profile Reels (one-time download):
+python -m playwright install chromium
 ```
+
+On Windows you can also just double-click `run_app.bat`. It uses the venv's own Python, so it keeps working if you move or rename the project folder, and it sets everything up on first run.
 
 ---
 

@@ -82,18 +82,27 @@ def build_ytdlp_format_string(media_type: str, quality_key: str, raw_format_id: 
     if media_type == "Image":
         return "best"
 
-    # Video mode
+    # Video mode.
+    #
+    # Prefer MP4 video + M4A (AAC) audio. YouTube's "bestaudio" is usually
+    # Opus/WebM; remuxing that into an MP4 produces a file that many players
+    # (Windows Media Player, Movies & TV, some phones) play with no sound.
+    # The fallbacks still cover sites that do not offer MP4/M4A.
+    compatible = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best"
+
     if not quality_key or quality_key == "Best Available":
-        return "bestvideo+bestaudio/best"
+        return compatible
 
     height_target = get_resolution_height_target(quality_key)
     if height_target:
         return (
+            f"bestvideo[height<={height_target}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"best[height<={height_target}][ext=mp4]/"
             f"bestvideo[height<={height_target}]+bestaudio/"
             f"best[height<={height_target}]/best"
         )
 
-    return "bestvideo+bestaudio/best"
+    return compatible
 
 
 def parse_raw_formats(raw_formats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

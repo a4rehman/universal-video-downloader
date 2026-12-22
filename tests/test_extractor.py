@@ -61,6 +61,8 @@ def test_empty_entry_falls_back_to_parent():
 @pytest.mark.parametrize("url,expected", [
     ("https://www.youtube.com/@TehzeebLibasOfficial/shorts", True),
     ("https://www.youtube.com/@TehzeebLibasOfficial", True),
+    ("https://www.youtube.com/@GreenEntertainmentTV/shows", True),
+    ("https://www.youtube.com/show/VLPLcdqZTZHraLM", True),
     ("https://www.youtube.com/channel/UC123/videos", True),
     ("https://www.youtube.com/playlist?list=PL123", True),
     ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL9", True),
@@ -69,6 +71,14 @@ def test_empty_entry_falls_back_to_parent():
 ])
 def test_looks_like_collection_youtube(url, expected):
     assert looks_like_collection(url, "YouTube") is expected
+
+
+def test_is_youtube_shows_url():
+    from src.extractor import is_youtube_shows_url
+    assert is_youtube_shows_url("https://www.youtube.com/@GreenEntertainmentTV/shows") is True
+    assert is_youtube_shows_url("https://www.youtube.com/@GreenEntertainmentTV/shows/") is True
+    assert is_youtube_shows_url("https://www.youtube.com/@GreenEntertainmentTV/videos") is False
+    assert is_youtube_shows_url("https://www.youtube.com/watch?v=123") is False
 
 
 def test_non_youtube_is_never_a_collection():

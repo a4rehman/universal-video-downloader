@@ -17,8 +17,17 @@ def test_filter_available_resolutions():
 
 
 def test_build_ytdlp_format_string():
-    assert build_ytdlp_format_string("Video", "Best Available") == "bestvideo+bestaudio/best"
-    assert "1080" in build_ytdlp_format_string("Video", "1080p")
+    # Video downloads must prefer MP4 + M4A (AAC) audio. Opus audio remuxed
+    # into MP4 plays silently in many common players.
+    best = build_ytdlp_format_string("Video", "Best Available")
+    assert best == "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best"
+    assert "ext=m4a" in best
+
+    selector_1080 = build_ytdlp_format_string("Video", "1080p")
+    assert "1080" in selector_1080
+    assert "ext=m4a" in selector_1080
+    assert "ext=mp4" in selector_1080
+
     assert build_ytdlp_format_string("Audio", "MP3") == "bestaudio/best"
     assert build_ytdlp_format_string("Video", "1080p", raw_format_id="137+140") == "137+140"
 

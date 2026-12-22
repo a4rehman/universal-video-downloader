@@ -6,8 +6,10 @@ from src.downloader import (
     DEFAULT_OUTPUT_TEMPLATE,
     FFMPEG_MISSING_MESSAGE,
     build_output_template,
+    ensure_compatible_audio,
     format_selector_needs_merge,
     locate_output_file,
+    probe_audio_codec,
     should_retry_client,
 )
 from src.filesystem import cleanup_stream_artifacts, is_stream_artifact
@@ -149,6 +151,8 @@ def test_locate_output_file_picks_newest_non_artifact(tmp_path):
     "This video requires a PO token",
     "HTTP Error 403: Forbidden",
     "Requested format is not available",
+    "Got error: 0 bytes read. Giving up after 10 retries",
+    "Unable to download video data: Incomplete read",
 ])
 def test_should_retry_client_on_client_errors(msg):
     assert should_retry_client(msg) is True
@@ -167,3 +171,22 @@ def test_should_not_retry_client_on_fatal_errors(msg):
 def test_ffmpeg_message_mentions_install_hint():
     assert "ffmpeg" in FFMPEG_MISSING_MESSAGE.lower()
     assert "merge" in FFMPEG_MISSING_MESSAGE.lower()
+
+
+# --- audio compatibility ------------------------------------------------
+
+def test_ensure_compatible_audio_skips_non_mp4(tmp_path):
+    video = tmp_path / "clip.webm"
+    video.write_bytes(b"not really a video")
+    assert ensure_compatible_audio(str(video)) == str(video)
+
+
+def test_ensure_compatible_audio_skips_missing_file(tmp_path):
+    missing = tmp_path / "missing.mp4"
+    assert ensure_compatible_audio(str(missing)) == str(missing)
+
+
+def test_probe_audio_codec_returns_none_for_invalid_file(tmp_path):
+    bad = tmp_path / "bad.mp4"
+    bad.write_bytes(b"not a video")
+    assert probe_audio_codec(str(bad)) is None

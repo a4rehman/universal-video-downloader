@@ -53,6 +53,27 @@ def is_instagram_collection_url(url: str) -> bool:
     return url_type in (InstagramURLType.PROFILE, InstagramURLType.REELS)
 
 
+def normalize_media_url(url: str) -> str:
+    """
+    Normalizes known platform URL variants into their canonical downloadable form.
+    For example, YouTube /show/VLPL... or /show/PL... browse endpoints are converted
+    to https://www.youtube.com/playlist?list=PL... so yt-dlp can list all episodes.
+    """
+    if not url or not isinstance(url, str):
+        return ""
+    trimmed = url.strip()
+    
+    # YouTube /show/ URLs: convert browseId / show playlist to standard playlist URL
+    # Matches patterns like /show/VLPL..., /show/PL..., /show/VL...
+    if "youtube.com" in trimmed.lower() or "youtu.be" in trimmed.lower():
+        m = re.search(r"/show/(?:VL)?([A-Za-z0-9_-]+)", trimmed)
+        if m:
+            playlist_id = m.group(1)
+            return f"https://www.youtube.com/playlist?list={playlist_id}"
+
+    return trimmed
+
+
 def is_valid_url(url: str) -> bool:
     """Returns True if input string is a valid HTTP/HTTPS URL."""
     if not url or not isinstance(url, str):
@@ -65,6 +86,7 @@ def is_valid_url(url: str) -> bool:
         return False
 
 
+
 def detect_platform(url: str) -> str:
     """
     Identifies the media platform from the URL domain.
@@ -75,37 +97,45 @@ def detect_platform(url: str) -> str:
         return "Unknown"
     
     netloc = urlparse(url.strip()).netloc.lower()
+    # Drop credentials and port so only the host name is compared.
+    host = netloc.rsplit("@", 1)[-1].split(":", 1)[0]
 
-    if "youtube.com" in netloc or "youtu.be" in netloc:
+    def on(*domains: str) -> bool:
+        # Match the domain itself or a subdomain of it. A plain substring test
+        # sent e.g. netflix.com and dropbox.com down the Twitter/X path because
+        # both contain "x.com".
+        return any(host == d or host.endswith("." + d) for d in domains)
+
+    if on("youtube.com", "youtu.be", "youtube-nocookie.com"):
         return "YouTube"
-    if "tiktok.com" in netloc:
+    if on("tiktok.com"):
         return "TikTok"
-    if "instagram.com" in netloc:
+    if on("instagram.com"):
         ig_type = classify_instagram_url(url)
         if ig_type != InstagramURLType.UNKNOWN:
             return ig_type.value
         return "Instagram"
-    if "twitter.com" in netloc or "x.com" in netloc:
+    if on("twitter.com", "x.com"):
         return "Twitter / X"
-    if "facebook.com" in netloc or "fb.watch" in netloc:
+    if on("facebook.com", "fb.watch", "fb.com"):
         return "Facebook"
-    if "pinterest.com" in netloc or "pin.it" in netloc:
+    if on("pinterest.com", "pin.it") or re.search(r"(^|\.)pinterest\.[a-z.]+$", host):
         return "Pinterest"
-    if "vimeo.com" in netloc:
+    if on("vimeo.com"):
         return "Vimeo"
-    if "twitch.tv" in netloc:
+    if on("twitch.tv"):
         return "Twitch"
-    if "soundcloud.com" in netloc:
+    if on("soundcloud.com"):
         return "SoundCloud"
-    if "reddit.com" in netloc or "redd.it" in netloc:
+    if on("reddit.com", "redd.it"):
         return "Reddit"
-    if "dailymotion.com" in netloc:
+    if on("dailymotion.com", "dai.ly"):
         return "Dailymotion"
-    if "linkedin.com" in netloc:
+    if on("linkedin.com"):
         return "LinkedIn"
-    if "snapchat.com" in netloc or "snapchat.com/spotlight" in url.lower():
+    if on("snapchat.com"):
         return "Snapchat"
-    
+
     # Check direct image extensions
     path_lower = urlparse(url.strip()).path.lower()
     if path_lower.endswith(('.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg', '.bmp')):
