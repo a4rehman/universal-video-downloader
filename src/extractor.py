@@ -219,7 +219,6 @@ def _build_ydl_opts(
         'quiet': True,
         'no_warnings': True,
         'logger': _QuietLogger(),
-        'nocheckcertificate': True,
         # Kept False so the real extractor error (rather than a generic
         # "empty metadata") is surfaced to the user.
         'ignoreerrors': False,
@@ -571,7 +570,6 @@ def _build_instagram_ydl_opts(
         'quiet': True,
         'no_warnings': True,
         'logger': _QuietLogger(),
-        'nocheckcertificate': True,
         'ignoreerrors': False,
         'http_headers': {
             'User-Agent': DESKTOP_USER_AGENT,

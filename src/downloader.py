@@ -8,7 +8,9 @@ import subprocess
 import time
 import requests
 import yt_dlp
-from typing import Callable, Optional, Tuple, Dict, Any
+from dataclasses import replace
+from typing import Callable, Optional, Tuple, Dict, Any, Set
+from urllib.parse import urljoin
 from .validators import sanitize_filename
 
 # Patch yt_dlp filename sanitization to replace vertical bar and its full-width variant before Windows sanitization.
@@ -26,7 +28,7 @@ from .media import AdvancedOptions, JobStatus
 from .errors import FFmpegError  # noqa: F401  (re-exported for callers/tests)
 from .extractor import DESKTOP_USER_AGENT
 from .system import get_ffmpeg_location, has_ffmpeg, resolve_js_runtime
-from .filesystem import cleanup_stream_artifacts, is_stream_artifact
+from .filesystem import cleanup_stream_artifacts, is_stream_artifact, output_stem
 from .cookies import apply_cookie_opts
 from . import runtime
 
@@ -82,6 +84,10 @@ def should_retry_client(msg: str) -> bool:
     ))
 
 
+# Files that sit next to a download but are never the download itself.
+SIDECAR_EXTENSIONS = ('.webp', '.jpg', '.jpeg', '.png', '.vtt', '.srt', '.ass', '.lrc', '.json', '.description')
+
+
 def locate_output_file(output_dir: str, filename_hint: Optional[str] = None, files_before: Optional[set] = None) -> Optional[str]:
     """
     Robustly identifies the actual final output file generated on disk.
@@ -91,6 +97,24 @@ def locate_output_file(output_dir: str, filename_hint: Optional[str] = None, fil
     """
     if filename_hint and os.path.isfile(filename_hint) and os.path.getsize(filename_hint) > 0 and not is_stream_artifact(filename_hint):
         return filename_hint
+
+    # Same name, different extension (an audio download ends as .mp3, not .webm).
+    # Checked before "newest file", which could belong to a parallel download.
+    if filename_hint:
+        stem = os.path.splitext(os.path.basename(filename_hint))[0]
+        folder = os.path.dirname(filename_hint) or output_dir
+        try:
+            matches = [
+                os.path.join(folder, f) for f in os.listdir(folder)
+                if os.path.splitext(f)[0] == stem
+                and not is_stream_artifact(f)
+                and not f.lower().endswith(SIDECAR_EXTENSIONS + ('.part', '.ytdl', '.tmp'))
+                and os.path.getsize(os.path.join(folder, f)) > 0
+            ]
+            if matches:
+                return max(matches, key=os.path.getmtime)
+        except OSError:
+            pass
 
     # Check newly created files in directory
     try:
@@ -146,7 +170,6 @@ def apply_common_opts(
 
     # Desktop UA: a mobile UA breaks YouTube channel/tab listings.
     ydl_opts.setdefault('http_headers', {})['User-Agent'] = DESKTOP_USER_AGENT
-    ydl_opts['nocheckcertificate'] = True
     # Always produce Windows-safe file names, even when the server runs elsewhere.
     ydl_opts['windowsfilenames'] = True
     ydl_opts['trim_file_name'] = 180
@@ -311,6 +334,24 @@ def build_output_template(options: AdvancedOptions) -> str:
     return template
 
 
+def unique_stem(output_dir: str, stem: str) -> str:
+    """
+    Returns `stem`, or "stem (2)" and so on when a file already has that name.
+
+    yt-dlp treats an existing file as "already downloaded", so reusing a custom
+    name returned the old file as if it were the new video.
+    """
+    try:
+        taken = {os.path.splitext(f)[0].lower() for f in os.listdir(output_dir)}
+    except OSError:
+        return stem
+    candidate, number = stem, 2
+    while candidate.lower() in taken:
+        candidate = f"{stem} ({number})"
+        number += 1
+    return candidate
+
+
 def download_media(
     url: str,
     media_type: str,
@@ -392,7 +433,15 @@ def _download_media(
     except Exception:
         files_before = set()
 
+    # Names used by this download only, so cleanup never touches other jobs.
+    own_stems: Set[str] = set()
+
+    def cleanup_own(keep: Optional[str] = None):
+        cleanup_stream_artifacts(output_dir, keep={keep} if keep else None, stems=own_stems)
+
     def internal_progress_hook(d):
+        if d.get('filename'):
+            own_stems.add(output_stem(d['filename']))
         if cancel_event and getattr(cancel_event, "is_set", lambda: False)():
             raise Exception("Download cancelled by user.")
         # Stops an oversized web download early. No effect on a PC.
@@ -414,6 +463,9 @@ def _download_media(
     if media_type == "Audio" and audio_codec.lower() not in ("m4a", "copy") and not ffmpeg_location:
         return False, FFMPEG_MISSING_MESSAGE
 
+    if options.custom_filename:
+        stem = sanitize_filename(options.custom_filename, fallback='download')
+        options = replace(options, custom_filename=unique_stem(output_dir, stem))
     outtmpl_pattern = build_output_template(options)
     from .validators import detect_platform
     is_youtube = (detect_platform(url) == "YouTube")
@@ -478,11 +530,13 @@ def _download_media(
                 'preferredcodec': audio_codec.lower(),
                 'preferredquality': q_clean,
             })
-            if options.embed_thumbnail:
-                postprocessors.append({'key': 'EmbedThumbnail'})
-                ydl_opts['writethumbnail'] = True
+            # Metadata first: rewriting the tags afterwards can drop the cover.
             if options.embed_metadata:
                 postprocessors.append({'key': 'FFmpegMetadata'})
+            # WAV cannot hold a cover, and yt-dlp fails the whole download if asked.
+            if options.embed_thumbnail and audio_codec.lower() != "wav":
+                postprocessors.append({'key': 'EmbedThumbnail'})
+                ydl_opts['writethumbnail'] = True
 
         # Subtitles handling
         if options.subtitles_enabled:
@@ -510,14 +564,18 @@ def _download_media(
                 if info:
                     entries = info.get('entries')
                     if entries:
-                        first = next((e for e in entries if e), None)
-                        filename_hint = ydl.prepare_filename(first) if first else None
-                    else:
-                        filename_hint = ydl.prepare_filename(info)
+                        info = next((e for e in entries if e), None)
+                    if info:
+                        # yt-dlp reports the exact final path after merging/converting.
+                        finals = [r.get('filepath') for r in info.get('requested_downloads') or []]
+                        filename_hint = next(
+                            (p for p in finals if p and os.path.isfile(p)), None
+                        ) or ydl.prepare_filename(info)
+                        own_stems.add(output_stem(filename_hint))
         except Exception as e:
             last_error_msg = str(e)
             # Remove per-stream intermediates left behind by the aborted attempt.
-            cleanup_stream_artifacts(output_dir, keep={filename_hint} if filename_hint else None)
+            cleanup_own(keep=filename_hint)
 
             low_err = last_error_msg.lower()
             if "cancelled by user" in low_err:
@@ -540,12 +598,18 @@ def _download_media(
             if media_type == "Video":
                 located = ensure_compatible_audio(located, progress_callback)
             # Best-effort sweep of any leftovers from partial merges.
-            cleanup_stream_artifacts(output_dir, keep={located})
-            # Remove any stray thumbnail images left behind
+            cleanup_own(keep=located)
+            # Remove stray thumbnails this download left behind, but never an
+            # image that was in the folder before it started.
             base_hint = os.path.splitext(located)[0]
             for ext in ('.webp', '.jpg', '.jpeg', '.png'):
                 thumb_f = base_hint + ext
-                if os.path.isfile(thumb_f) and thumb_f != located:
+                if (
+                    os.path.isfile(thumb_f)
+                    and thumb_f != located
+                    and os.path.abspath(os.path.dirname(thumb_f)) == os.path.abspath(output_dir)
+                    and os.path.basename(thumb_f) not in files_before
+                ):
                     try:
                         os.remove(thumb_f)
                     except Exception:
@@ -553,7 +617,7 @@ def _download_media(
             return True, located
 
         # No final file: the streams were downloaded but never merged.
-        cleanup_stream_artifacts(output_dir)
+        cleanup_own()
         last_error_msg = (
             "Downloaded streams were not merged into a single file. "
             + (FFMPEG_MISSING_MESSAGE if not has_ffmpeg() else "Please try 'Best Available' quality.")
@@ -561,6 +625,29 @@ def _download_media(
         break
 
     return False, last_error_msg or "File download completed but target output file could not be verified on disk."
+
+
+def _open_image(url: str, max_redirects: int = 5):
+    """
+    Opens an image link, following redirects one at a time so that each new
+    address passes the web version's private-network check.
+    """
+    for _ in range(max_redirects + 1):
+        runtime.check_url_allowed(url)
+        response = requests.get(
+            url,
+            stream=True,
+            timeout=30,
+            allow_redirects=False,
+            # Many image CDNs reject the default python-requests user agent.
+            headers={'User-Agent': DESKTOP_USER_AGENT},
+        )
+        location = response.headers.get('location')
+        if response.status_code not in (301, 302, 303, 307, 308) or not location:
+            return response
+        response.close()
+        url = urljoin(url, location)
+    raise requests.TooManyRedirects("This image link redirects too many times.")
 
 
 def download_direct_image(
@@ -573,13 +660,7 @@ def download_direct_image(
     """Downloads a direct image file via HTTP GET."""
     full_path = None
     try:
-        r = requests.get(
-            url,
-            stream=True,
-            timeout=30,
-            # Many image CDNs reject the default python-requests user agent.
-            headers={'User-Agent': DESKTOP_USER_AGENT},
-        )
+        r = _open_image(url)
         if r.status_code != 200:
             return False, f"HTTP Error {r.status_code}"
 
@@ -593,11 +674,12 @@ def download_direct_image(
         if ext == 'jpeg':
             ext = 'jpg'
         if options.custom_filename:
-            filename = f"{sanitize_filename(options.custom_filename)}.{ext}"
+            stem = sanitize_filename(options.custom_filename)
         else:
-            filename = f"image_{int(time.time())}.{ext}"
+            stem = f"image_{int(time.time())}"
 
-        full_path = os.path.join(output_dir, filename)
+        # Never overwrite an image that is already there.
+        full_path = os.path.join(output_dir, f"{unique_stem(output_dir, stem)}.{ext}")
         total_len = int(r.headers.get('content-length') or 0)
         downloaded = 0
 

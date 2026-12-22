@@ -56,13 +56,25 @@ def is_stream_artifact(filename: str) -> bool:
     return bool(STREAM_ARTIFACT_RE.search(os.path.basename(filename)))
 
 
-def cleanup_stream_artifacts(directory: str, max_age_seconds: int = 0, keep: Optional[Set[str]] = None) -> List[str]:
+def output_stem(filename: str) -> str:
+    """Base name shared by a final file and its intermediates ("a.f137.mp4" -> "a")."""
+    name = os.path.basename(filename)
+    if is_stream_artifact(name):
+        return STREAM_ARTIFACT_RE.sub("", name)
+    return os.path.splitext(name)[0]
+
+
+def cleanup_stream_artifacts(directory: str, max_age_seconds: int = 0, keep: Optional[Set[str]] = None,
+                             stems: Optional[Set[str]] = None) -> List[str]:
     """
     Deletes leftover per-stream intermediates ("title.f251.webm", "title.temp.mp4", ...)
     left in `directory` by failed or unmerged downloads.
 
     `keep` holds absolute paths of files that must never be removed, which lets
     the caller protect a valid final output file.
+    `stems` limits the cleanup to intermediates of those downloads. Parallel
+    downloads share one folder, so without it one job would delete the finished
+    video stream that another job is still waiting to merge.
     Returns the list of removed paths.
     """
     removed: List[str] = []
@@ -79,6 +91,8 @@ def cleanup_stream_artifacts(directory: str, max_age_seconds: int = 0, keep: Opt
 
     for name in entries:
         if not is_stream_artifact(name):
+            continue
+        if stems is not None and output_stem(name) not in stems:
             continue
 
         path = os.path.join(directory, name)

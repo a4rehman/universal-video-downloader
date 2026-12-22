@@ -117,6 +117,9 @@ def test_instagram_empty_result_handling(monkeypatch):
         def extract_reel_urls(self, url, max_reels=50):
             return []
 
+    # extractor.py holds its own reference. Patching only the scraper module left
+    # the real scraper running, so this test opened a browser on instagram.com.
+    monkeypatch.setattr("src.extractor.InstagramReelsScraper", MockBlockedScraper)
     monkeypatch.setattr("src.instagram_scraper.InstagramReelsScraper", MockBlockedScraper)
     monkeypatch.setattr("src.extractor._extract_instagram_reels", lambda *a, **kw: None)
 

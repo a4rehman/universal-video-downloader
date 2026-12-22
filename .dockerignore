@@ -1,0 +1,14 @@
+# Keeps secrets and local files out of the image ("COPY . ." copies the rest).
+.git
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+cookies.txt
+*.cookies
+venv
+.venv
+downloads
+__pycache__
+.pytest_cache
+*.log

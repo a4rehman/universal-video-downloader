@@ -6,11 +6,14 @@ automatic versioned schema migrations, health checks, parameterized queries,
 and graceful offline fallback to local JSON storage.
 """
 
+import functools
 import os
 import ssl
 import time
 import json
 import logging
+import threading
+import uuid
 from typing import Dict, Any, List, Optional, Tuple
 
 logger = logging.getLogger("omnistream.database")
@@ -369,7 +372,7 @@ class CloudHistoryRepository:
         thumbnail: Optional[str] = None,
         status: str = "Completed"
     ) -> bool:
-        rec_id = f"hist_{int(time.time()*1000)}"
+        rec_id = f"hist_{uuid.uuid4().hex}"
         now_ts = time.time()
 
         if is_db_configured():
@@ -484,7 +487,7 @@ class CloudFavoritesRepository:
     def add_favorite(url: str, title: str, platform: str = "Web", name: str = "") -> bool:
         if not url:
             return False
-        fav_id = f"fav_{int(time.time()*1000)}"
+        fav_id = f"fav_{uuid.uuid4().hex}"
         now_ts = time.time()
 
         if is_db_configured():
@@ -512,10 +515,11 @@ class CloudFavoritesRepository:
             try:
                 with TiDBConnectionManager.get_connection() as conn:
                     with conn.cursor() as cur:
+                        # Single % signs: PyMySQL only unescapes %% when it gets parameters.
                         cur.execute(
                             """
                             SELECT id, url, title, name, platform,
-                                   DATE_FORMAT(added_at, '%%Y-%%m-%%d %%H:%%i:%%s') AS added_at,
+                                   DATE_FORMAT(added_at, '%Y-%m-%d %H:%i:%s') AS added_at,
                                    created_timestamp AS timestamp
                             FROM favorites
                             ORDER BY created_timestamp DESC
@@ -602,6 +606,36 @@ LOCAL_HIST_FILE = os.path.join(os.path.expanduser("~"), ".omnistream_history.jso
 LOCAL_FAV_FILE = os.path.join(os.path.expanduser("~"), ".omnistream_favorites.json")
 
 
+# Downloads finish on several threads at once. Without the lock two of them could
+# read the same list and the second write would drop the first one's record.
+_local_lock = threading.RLock()
+
+
+def _locked(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with _local_lock:
+            return func(*args, **kwargs)
+    return wrapper
+
+
+def _write_local_json(path: str, data: List[Dict[str, Any]]) -> None:
+    """Replaces the file in one step, so a crash cannot leave half a list behind."""
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, path)
+            return
+        except PermissionError:
+            # Windows refuses while an antivirus or backup tool has the file open.
+            if attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+@_locked
 def _load_local_history() -> List[Dict[str, Any]]:
     if not os.path.exists(LOCAL_HIST_FILE):
         return []
@@ -613,6 +647,7 @@ def _load_local_history() -> List[Dict[str, Any]]:
         return []
 
 
+@_locked
 def _save_local_history_record(rec_id: str, url: str, title: str, platform: str,
                                format_type: str, resolution: str, size_str: str,
                                file_path: Optional[str], thumbnail: Optional[str],
@@ -635,8 +670,7 @@ def _save_local_history_record(rec_id: str, url: str, title: str, platform: str,
             "status": status,
         }
         records.insert(0, new_entry)
-        with open(LOCAL_HIST_FILE, "w", encoding="utf-8") as f:
-            json.dump(records[:500], f, indent=2, ensure_ascii=False)
+        _write_local_json(LOCAL_HIST_FILE, records[:500])
         return True
     except Exception:
         return False
@@ -660,26 +694,27 @@ def _search_local_history(query: str, platform: str, fmt: str, sort_by: str) -> 
     return records
 
 
+@_locked
 def _delete_local_history(record_id: str) -> bool:
     try:
         records = _load_local_history()
         updated = [r for r in records if r.get("id") != record_id and r.get("url") != record_id]
-        with open(LOCAL_HIST_FILE, "w", encoding="utf-8") as f:
-            json.dump(updated, f, indent=2, ensure_ascii=False)
+        _write_local_json(LOCAL_HIST_FILE, updated)
         return True
     except Exception:
         return False
 
 
+@_locked
 def _clear_local_history() -> bool:
     try:
-        with open(LOCAL_HIST_FILE, "w", encoding="utf-8") as f:
-            json.dump([], f, indent=2)
+        _write_local_json(LOCAL_HIST_FILE, [])
         return True
     except Exception:
         return False
 
 
+@_locked
 def _load_local_favorites() -> List[Dict[str, Any]]:
     if not os.path.exists(LOCAL_FAV_FILE):
         return []
@@ -691,6 +726,7 @@ def _load_local_favorites() -> List[Dict[str, Any]]:
         return []
 
 
+@_locked
 def _save_local_favorite(fav_id: str, url: str, title: str, platform: str, name: str, timestamp: float) -> bool:
     try:
         favs = _load_local_favorites()
@@ -705,28 +741,27 @@ def _save_local_favorite(fav_id: str, url: str, title: str, platform: str, name:
             "timestamp": timestamp,
         }
         favs.insert(0, new_fav)
-        with open(LOCAL_FAV_FILE, "w", encoding="utf-8") as f:
-            json.dump(favs, f, indent=2, ensure_ascii=False)
+        _write_local_json(LOCAL_FAV_FILE, favs)
         return True
     except Exception:
         return False
 
 
+@_locked
 def _remove_local_favorite(fav_id_or_url: str) -> bool:
     try:
         favs = _load_local_favorites()
         updated = [f for f in favs if f.get("id") != fav_id_or_url and f.get("url") != fav_id_or_url]
-        with open(LOCAL_FAV_FILE, "w", encoding="utf-8") as f:
-            json.dump(updated, f, indent=2, ensure_ascii=False)
+        _write_local_json(LOCAL_FAV_FILE, updated)
         return True
     except Exception:
         return False
 
 
+@_locked
 def _clear_local_favorites() -> bool:
     try:
-        with open(LOCAL_FAV_FILE, "w", encoding="utf-8") as f:
-            json.dump([], f, indent=2)
+        _write_local_json(LOCAL_FAV_FILE, [])
         return True
     except Exception:
         return False

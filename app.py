@@ -1235,11 +1235,12 @@ def page_settings():
             index=quality_index,
             help="1080p keeps files smaller and downloads faster. 'Best quality' can be a very large 4K file.",
         )
+        max_parallel = 2 if WEB else 5
         concurrency = st.slider(
             "How many files to download at the same time",
             min_value=1,
-            max_value=2 if WEB else 5,
-            value=int(settings.get("max_concurrency", 2)),
+            max_value=max_parallel,
+            value=max(1, min(max_parallel, int(settings.get("max_concurrency", 2)))),
             help=(
                 "On a slow connection use 1 or 2. More parallel downloads split "
                 "your bandwidth, so each file finishes later."
