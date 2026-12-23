@@ -237,12 +237,21 @@ def _explain_error(err: Exception) -> Dict[str, Any]:
             "technical_details": tech,
         }
 
+    if "drm" in raw_lower:
+        return {
+            "category": ErrorCategory.EXTRACTOR_ERROR,
+            "title": "Protected Video",
+            "user_message": "This video is DRM protected, so it cannot be downloaded.",
+            "tip": "Services such as Netflix lock their videos. Use the download button in their own app.",
+            "technical_details": tech,
+        }
+
     if "unsupported url" in raw_lower or "no suitable extractor" in raw_lower:
         return {
             "category": ErrorCategory.UNSUPPORTED_URL,
-            "title": "Unsupported Platform URL",
-            "user_message": "yt-dlp could not find a suitable extractor for this web page.",
-            "tip": "Verify if the URL points directly to media content or a supported site.",
+            "title": "No Video Found",
+            "user_message": "OmniStream opened this page but found no video it can download.",
+            "tip": "Open the page of one single video, not a home or search page. If the video needs a login, add a cookies.txt file in Settings.",
             "technical_details": tech,
         }
 

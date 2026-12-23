@@ -57,6 +57,7 @@ The app has five simple pages:
 - 🔊 **Playable Everywhere**: Video downloads use MP4 with AAC audio (not Opus-in-MP4), so sound works in Windows Media Player, Movies & TV, phones, and browsers. 1080p is the default for a good balance of quality and speed.
 - 🎵 **High-Fidelity Audio Extraction**: Convert videos into MP3, M4A, WAV, or Opus at 320, 256, 192, or 128 kbps.
 - 🖼️ **Direct Image & Thumbnail Extraction**: Download high-resolution images or embed thumbnails directly into media files.
+- 🔎 **Works on Unknown Websites**: When yt-dlp has no support for a site, OmniStream opens the page in a headless browser, presses play, and downloads the stream the player loads. DRM-protected services (Netflix, Prime Video, Disney+) are not supported.
 - 💬 **Subtitle & Caption Engine**: Download manual or auto-generated SRT/VTT subtitles, or embed them into MP4 files.
 - 📦 **Playlist & Channel Batch Downloader**: Channel, Shorts-tab, or playlist links expand into every video, each queued as its own background job with independent progress, retry, and cancel. Interactive playlist checklist selector and multi-threaded batch queue.
 - 🎞️ **Robust Instagram Support**: Distinguishes collections (profiles and reels listings) from individual Reels/Posts. Discovers accessible Reels and prevents attempting to download profile URLs directly.
@@ -89,6 +90,7 @@ OmniStream/
 │   ├── filesystem.py       # Directory management & temp file cleanup
 │   ├── errors.py           # Structured error taxonomy & diagnostic mapper
 │   ├── system.py           # Dependency checks (FFmpeg, Node.js, network status, TiDB health)
+│   ├── page_finder.py      # Finds the video on sites yt-dlp does not know
 │   ├── instagram_scraper.py# Cookie-free & session Instagram Reel extractor
 │   ├── runtime.py          # PC or web mode, and the web safety rules
 │   ├── library.py          # Permanent or per-visit history & saved links

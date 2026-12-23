@@ -24,6 +24,7 @@ from .system import resolve_js_runtime
 from .cookies import apply_cookie_opts, COOKIES_TXT_HELP
 from .runtime import check_url_allowed
 from .instagram_scraper import InstagramReelsScraper
+from . import page_finder
 
 
 # Player client fallback chains for YouTube. None = let yt-dlp choose its own
@@ -1010,7 +1011,51 @@ def extract_media_info(
             if platform == "YouTube" and _is_fatal_youtube_error(e):
                 break
 
+    if page_finder.should_search_page(url, last_err):
+        try:
+            found = page_finder.find_media(url, cookies_file)
+        except page_finder.DRMProtectedError as e:
+            raise ExtractorError(str(e), details=str(e)) from None
+        if found:
+            return _metadata_from_page(url, found, platform, cookies_browser, cookies_file)
+
     raise ExtractorError(_friendly_error(last_err, url), details=str(last_err))
+
+
+def _metadata_from_page(
+    url: str,
+    found: "page_finder.FoundMedia",
+    platform: str,
+    cookies_browser: Optional[str],
+    cookies_file: Optional[str],
+) -> MediaMetadata:
+    """
+    Describes a video found by page_finder. The page address is kept as the URL,
+    because the stream link itself usually expires within minutes.
+    """
+    info: Dict[str, Any] = {}
+    opts = _build_ydl_opts(
+        found.url, detect_platform(found.url), None, None, cookies_browser, cookies_file=cookies_file,
+    )
+    opts['http_headers'].update(found.http_headers())
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(found.url, download=False) or {}
+    except Exception:
+        pass  # The preview has no quality list, but the download may still work.
+
+    formats = info.get("formats") or []
+    return MediaMetadata(
+        url=url,
+        title=(info.get("title") if found.is_embed else None) or found.title or info.get("title") or "Video",
+        thumbnail=found.thumbnail or info.get("thumbnail"),
+        uploader=info.get("uploader"),
+        duration=info.get("duration"),
+        platform=platform,
+        available_formats=formats,
+        available_resolutions=filter_available_resolutions(formats),
+        raw_info=info,
+    )
 
 
 def _friendly_error(err: Any, url: str) -> str:

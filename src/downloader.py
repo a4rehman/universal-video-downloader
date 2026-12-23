@@ -30,7 +30,7 @@ from .extractor import DESKTOP_USER_AGENT
 from .system import get_ffmpeg_location, has_ffmpeg, resolve_js_runtime
 from .filesystem import cleanup_stream_artifacts, is_stream_artifact, output_stem
 from .cookies import apply_cookie_opts
-from . import runtime
+from . import page_finder, runtime
 
 YOUTUBE_CLIENT_CHAINS = [
     ['visionos', 'web_embedded'],
@@ -399,6 +399,54 @@ def download_media(
 
 def _download_media(
     url: str,
+    media_type: str,
+    quality_key: str,
+    output_dir: str,
+    audio_codec: str = "MP3",
+    audio_quality: str = "192 kbps",
+    options: Optional[AdvancedOptions] = None,
+    cookies_browser: Optional[str] = None,
+    cookies_file: Optional[str] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancel_event: Optional[Any] = None,
+) -> Tuple[bool, str]:
+    """Downloads with yt-dlp, then searches the page itself if that fails."""
+    def attempt(address, found=None):
+        return _download_with_ytdlp(
+            address, media_type, quality_key, output_dir, audio_codec, audio_quality, options,
+            cookies_browser, cookies_file, progress_callback, cancel_event, found=found,
+        )
+
+    # The preview has usually found the stream already.
+    known = page_finder.cached_media(url, cookies_file) if media_type != "Image" else None
+    if known:
+        success, result = attempt(known.url, known)
+        if success or not page_finder.should_search_page(url, result):
+            return success, result
+        page_finder.forget_media(url, cookies_file)  # The link has expired.
+    else:
+        success, result = attempt(url)
+        if success or media_type == "Image" or not page_finder.should_search_page(url, result):
+            return success, result
+
+    if cancel_event and getattr(cancel_event, "is_set", lambda: False)():
+        return False, "Download cancelled by user."
+    if progress_callback:
+        try:
+            progress_callback({"status": "processing", "message": "Searching the page for its video…"})
+        except Exception:
+            pass
+    try:
+        found = page_finder.find_media(url, cookies_file)
+    except page_finder.DRMProtectedError as exc:
+        return False, str(exc)
+    if cancel_event and getattr(cancel_event, "is_set", lambda: False)():
+        return False, "Download cancelled by user."
+    return attempt(found.url, found) if found else (False, result)
+
+
+def _download_with_ytdlp(
+    url: str,
     media_type: str,  # "Video", "Audio", "Image"
     quality_key: str,  # "Best Available", "1080p", etc.
     output_dir: str,
@@ -409,6 +457,7 @@ def _download_media(
     cookies_file: Optional[str] = None,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     cancel_event: Optional[Any] = None,
+    found: Optional[page_finder.FoundMedia] = None,
 ) -> Tuple[bool, str]:
     """
     Executes a media download task and returns (success: bool, file_path_or_error: str).
@@ -505,6 +554,8 @@ def _download_media(
         # Shared UA / FFmpeg / JS-runtime / cookies handling lives in one place
         # so the desktop and web front-ends cannot drift apart again.
         apply_common_opts(ydl_opts, url, cookies_browser, cookies_file)
+        if found:
+            ydl_opts['http_headers'].update(found.http_headers())
 
         if is_youtube and client_chain:
             ydl_opts['extractor_args'] = {
@@ -560,7 +611,15 @@ def _download_media(
         opts = build_opts(chain)
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
+                if found and not found.is_embed:
+                    # A bare stream is called "master" or "index". Use the page's title,
+                    # and its own id so two pages never share one file name.
+                    info = ydl.extract_info(url, download=False, process=False)
+                    info['title'] = found.title or info.get('title') or 'Video'
+                    info['id'] = found.media_id or info['id']
+                    info = ydl.process_ie_result(info, download=True)
+                else:
+                    info = ydl.extract_info(url, download=True)
                 if info:
                     entries = info.get('entries')
                     if entries:

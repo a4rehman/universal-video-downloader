@@ -16,7 +16,8 @@ imageio-ffmpeg>=0.4.9
 # TiDB Cloud Serverless (MySQL-compatible) connection driver & TLS support
 pymysql>=1.1.0
 cryptography>=42.0.0
-# Headless browser engine for JavaScript-rendered public social media profiles (e.g. Instagram Reels)
-playwright>=1.40.0
+# Headless browser for Instagram profiles, and for finding the video on websites
+# yt-dlp does not know
+playwright>=1.48.0
 # On a PC also run once:  python -m playwright install chromium
 # Streamlit Cloud uses the Chromium from packages.txt instead.
