@@ -108,6 +108,8 @@ def test_httponly_cookies_are_loaded(tmp_path, monkeypatch):
             return False
 
         class chromium:
+            executable_path = __file__
+
             @staticmethod
             def launch(headless=True):
                 return FakeBrowser()

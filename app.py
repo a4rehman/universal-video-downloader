@@ -765,7 +765,7 @@ def page_download():
                 st.session_state.analyzed_meta is None
                 or st.session_state.last_analyzed_url != url
             ):
-                with st.spinner("Looking up this link…"):
+                with st.spinner("Looking up this link… New websites can take up to a minute."):
                     try:
                         meta = extract_media_info(
                             url,
