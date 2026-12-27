@@ -560,6 +560,56 @@ def _media_card(meta, auto_download=False):
 # ---------------------------------------------------------------------------
 # Collection (playlist / channel / reels) card
 # ---------------------------------------------------------------------------
+def _look_up_again():
+    """Forgets the last result, so the same link is really looked up again."""
+    st.session_state.analyzed_meta = None
+    st.session_state.last_analyzed_url = ""
+    st.session_state.force_lookup = True
+
+
+def _instagram_blocked_help(meta):
+    """Explains an empty Instagram list and lets the user fix it on the spot."""
+    if WEB:
+        st.warning(
+            "⚠️ Instagram blocks web servers that are not logged in. "
+            "Add an Instagram cookies.txt file to try again, or open this link in OmniStream on your PC."
+        )
+        st.caption(
+            "The file works like a password, so use a spare account. It is kept only for "
+            "your visit and deleted from the server afterwards."
+        )
+        uploaded = st.file_uploader("Instagram cookies.txt", type=["txt"], key="ig_cookies")
+        if uploaded is not None:
+            content = uploaded.getvalue()
+            if not runtime.has_instagram_login(content):
+                st.error(
+                    "This file has no Instagram login in it. Log in to instagram.com first, "
+                    "then export cookies.txt from that tab."
+                )
+            else:
+                path = runtime.save_cookies(st.session_state.session_dir, content)
+                st.session_state.settings = {
+                    **st.session_state.settings, "cookies_browser": None, "cookies_file": path,
+                }
+                st.session_state.queue_mgr.set_cookies(cookies_browser=None, cookies_file=path)
+                st.success("✅ Login file added. Now press Show Reels.")
+    else:
+        st.warning(
+            "⚠️ Instagram wants a login. Open Settings → Private or age-restricted videos, "
+            "add your cookies.txt file, then try again."
+        )
+    st.button("🔄 Show Reels", type="primary", on_click=_look_up_again, width="stretch")
+    if meta.notice:
+        with st.expander("Technical details"):
+            st.code(meta.notice)
+
+
+def _select_first(keys, count_key):
+    count = int(st.session_state.get(count_key, 0) or 0)
+    for position, key in enumerate(keys):
+        st.session_state[key] = position < count
+
+
 def _collection_card(meta):
     count = len(meta.playlist_items)
     is_instagram = meta.platform.startswith("Instagram")
@@ -584,15 +634,16 @@ def _collection_card(meta):
                 st.markdown(f"This link contains **{count} {item_word}**.")
                 st.caption("Download everything, or pick only the ones you want.")
             else:
-                st.markdown("No items could be found for this link.")
+                st.markdown(
+                    "Instagram did not show its Reels list to this app."
+                    if is_instagram else "No items could be found for this link."
+                )
 
         if count == 0:
-            st.warning("⚠️ Nothing was found here.")
+            if not is_instagram:
+                st.warning("⚠️ Nothing was found here.")
             if is_instagram:
-                st.info(
-                    "Instagram often requires you to be logged in. "
-                    "Try pasting a direct link to one Reel or Post instead."
-                )
+                _instagram_blocked_help(meta)
             else:
                 st.info("The collection may be private. Try a direct link to a single video.")
             return
@@ -641,8 +692,22 @@ def _collection_card(meta):
             )
             st.button("Go to My Downloads", on_click=_go, args=("queue",), key="go_after_all")
 
-        with st.expander(f"Choose specific {item_word} (optional)"):
+        with st.expander(f"Choose specific {item_word} (optional)", expanded=is_instagram):
             keys = [f"pick_{abs(hash(meta.url))}_{item.index}" for item in meta.playlist_items]
+            for key, item in zip(keys, meta.playlist_items):
+                st.session_state.setdefault(key, item.selected)
+            count_key = f"first_n_{abs(hash(meta.url))}"
+            number_col, first_col = st.columns(2, vertical_alignment="bottom")
+            with number_col:
+                st.number_input(
+                    "How many, from the top?", min_value=1, max_value=count,
+                    value=min(9, count), step=1, key=count_key,
+                )
+            with first_col:
+                st.button(
+                    f"Select only the first {st.session_state[count_key]}",
+                    on_click=_select_first, args=(keys, count_key), width="stretch",
+                )
             select_col, clear_col = st.columns(2)
             with select_col:
                 st.button(
@@ -670,9 +735,9 @@ def _collection_card(meta):
                         except Exception:
                             st.markdown("🎞️")
                     with check_col:
-                        st.checkbox(f"#{item.index}  {item.title}", value=item.selected, key=key)
+                        st.checkbox(f"#{item.index}  {item.title}", key=key)
                 else:
-                    st.checkbox(f"#{item.index}  {item.title}", value=item.selected, key=key)
+                    st.checkbox(f"#{item.index}  {item.title}", key=key)
 
             if len(meta.playlist_items) > 500:
                 st.caption(
@@ -685,8 +750,10 @@ def _collection_card(meta):
                 key = f"pick_{abs(hash(meta.url))}_{item.index}"
                 item.selected = bool(st.session_state.get(key, item.selected))
 
-            if st.button("📥 Add selected to My Downloads", width="stretch"):
-                selected = [item for item in meta.playlist_items if item.selected]
+            selected = [item for item in meta.playlist_items if item.selected]
+            if st.button(
+                f"📥 Download selected ({len(selected)})", width="stretch", key="add_selected"
+            ):
                 if not selected:
                     st.warning("Please tick at least one item first.")
                 else:
@@ -758,12 +825,18 @@ def page_download():
         elif url:
             st.caption("⚠️ That doesn't look like a web link. It should start with http:// or https://")
 
-        should_analyze = bool(url) and is_valid_url(url) and (go or preview)
+        force = st.session_state.pop("force_lookup", False)
+        should_analyze = bool(url) and is_valid_url(url) and (go or preview or force)
 
         if should_analyze:
             if (
                 st.session_state.analyzed_meta is None
                 or st.session_state.last_analyzed_url != url
+                # An empty list may be a temporary block, so look again.
+                or (
+                    st.session_state.analyzed_meta.is_playlist
+                    and not st.session_state.analyzed_meta.playlist_items
+                )
             ):
                 with st.spinner("Looking up this link… New websites can take up to a minute."):
                     try:
