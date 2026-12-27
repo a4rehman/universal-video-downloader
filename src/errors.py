@@ -147,6 +147,15 @@ def _explain_error(err: Exception) -> Dict[str, Any]:
             "technical_details": tech,
         }
 
+    if "429" in raw_lower and "too many requests" in raw_lower:
+        return {
+            "category": ErrorCategory.RATE_LIMIT,
+            "title": "Too Many Requests",
+            "user_message": "The site is limiting this connection for now, so it refused the download.",
+            "tip": "Wait 15 to 30 minutes before you try again.",
+            "technical_details": tech,
+        }
+
     if cat == ErrorCategory.FFMPEG_ERROR or "ffmpeg" in raw_lower or "ffprobe" in raw_lower:
         return {
             "category": ErrorCategory.FFMPEG_ERROR,

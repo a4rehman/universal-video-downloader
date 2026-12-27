@@ -46,6 +46,8 @@ class MediaMetadata:
     playlist_title: Optional[str] = None
     playlist_count: int = 0
     playlist_items: List[PlaylistItem] = field(default_factory=list)
+    # Why a collection came back empty, in words for the user.
+    notice: Optional[str] = None
     raw_info: Dict[str, Any] = field(default_factory=dict)
 
 

@@ -23,6 +23,13 @@ logger = logging.getLogger("omnistream.queue")
 # the same time is `max_concurrency`, which can be changed while the app runs.
 MAX_WORKER_THREADS = 8
 
+# Instagram answers "429 Too Many Requests" when several reels are requested at
+# once, so its downloads run one by one with a pause in between. Shared by every
+# visitor, because Instagram sees one address for the whole server.
+INSTAGRAM_GAP_SECONDS = 5.0
+_instagram_lock = threading.Lock()
+_instagram_last_end = 0.0
+
 ACTIVE_STATUSES = (JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.PROCESSING)
 
 
@@ -243,7 +250,12 @@ class QueueManager:
             self._running_ids.add(job.job_id)
             cancel_evt = self.cancel_events.get(job.job_id)
 
+        holds_instagram = False
         try:
+            if "instagram.com" in job.url.lower():
+                holds_instagram = self._wait_for_instagram_turn(cancel_evt)
+                if not holds_instagram:
+                    return
             # Wait for a free download slot (respects the live concurrency setting).
             with self._slot_cond:
                 while self._active_count >= self.max_concurrency:
@@ -258,8 +270,29 @@ class QueueManager:
                     self._active_count -= 1
                     self._slot_cond.notify_all()
         finally:
+            if holds_instagram:
+                global _instagram_last_end
+                _instagram_last_end = time.monotonic()
+                _instagram_lock.release()
             with self.lock:
                 self._running_ids.discard(job.job_id)
+
+    @staticmethod
+    def _wait_for_instagram_turn(cancel_evt: Optional[threading.Event]) -> bool:
+        """Takes the Instagram lock after the pause. False if the job was cancelled."""
+        def cancelled() -> bool:
+            return cancel_evt is not None and cancel_evt.is_set()
+
+        while not _instagram_lock.acquire(timeout=0.5):
+            if cancelled():
+                return False
+        while not cancelled():
+            left = _instagram_last_end + INSTAGRAM_GAP_SECONDS - time.monotonic()
+            if _instagram_last_end == 0.0 or left <= 0:
+                return True
+            time.sleep(min(left, 0.5))
+        _instagram_lock.release()
+        return False
 
     def _execute_job(self, job: DownloadJob, cancel_evt: Optional[threading.Event]):
         with self.lock:

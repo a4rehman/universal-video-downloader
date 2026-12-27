@@ -168,6 +168,15 @@ def save_cookies(session_dir: str, content: bytes) -> str:
     return path
 
 
+def has_instagram_login(content: bytes) -> bool:
+    """True when a cookies.txt holds Instagram's login cookie."""
+    for line in content.decode("utf-8", errors="ignore").splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) >= 7 and "instagram.com" in parts[0] and parts[5] == "sessionid" and parts[6]:
+            return True
+    return False
+
+
 def delete_cookies(session_dir: str) -> None:
     try:
         os.remove(os.path.join(session_dir, "cookies.txt"))

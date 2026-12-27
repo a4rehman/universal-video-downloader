@@ -783,6 +783,7 @@ def extract_media_info(
     if platform.startswith("Instagram") and is_collection:
         # First try the yt-dlp-based extractor (may raise ExtractorError on auth failure)
         merged = None
+        block_reason = None
         try:
             merged = _extract_instagram_reels(
                 url=url,
@@ -791,10 +792,10 @@ def extract_media_info(
                 reels_only=reels_only,
                 cookies_file=cookies_file,
             )
-        except Exception:
+        except Exception as exc:
             # yt-dlp's Instagram extractor often fails (auth required, broken extractor).
             # Fall through to the InstagramReelsScraper fallback below.
-            pass
+            block_reason = str(exc)
 
         # If the yt-dlp extractor succeeded, return it immediately.
         if merged is not None:
@@ -876,8 +877,9 @@ def extract_media_info(
                     else:
                         base.playlist_title = f"Instagram Reels ({len(playlist_items)})"
                     return base
-        except Exception:
-            pass
+            block_reason = getattr(scraper, "last_error", None) or block_reason
+        except Exception as exc:
+            block_reason = str(exc)
 
         # If we're dealing with an Instagram collection and haven't found any Reels,
         # return empty playlist metadata instead of falling through to generic
@@ -899,6 +901,7 @@ def extract_media_info(
                 playlist_title="Instagram Reels",
                 playlist_items=[],
                 playlist_count=0,
+                notice=block_reason,
             )
     # A bare channel handle only exposes its default tab, which hides Shorts.
     # Enumerate every tab so "download everything on this channel" really does.
