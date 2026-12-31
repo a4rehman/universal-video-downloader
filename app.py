@@ -67,7 +67,7 @@ def _require_password():
 _require_password()
 
 # History and saved links may only be kept permanently when one person uses the
-# app: always on a PC, and on the web only behind a password with TiDB set up.
+# app: always on a PC, and on the web only behind a password with a cloud database set up.
 KEEP_LIBRARY = not WEB or (bool(runtime.get_app_password()) and is_db_configured())
 
 for _key, _default in {
