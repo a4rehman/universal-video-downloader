@@ -37,7 +37,16 @@ password = "your_cluster_password"
 database = "omnistream"
 ```
 
-Keep the plain lines above `[database]`. History is kept permanently on the web only
+To use Cloudflare D1 instead of TiDB, leave out `[database]` and add:
+
+```toml
+[d1]
+account_id = "your_cloudflare_account_id"
+database_id = "your_d1_database_id"
+api_token = "your_api_token"   # Permission needed: Account > D1 > Edit. Nothing else.
+```
+
+Keep the plain lines above `[database]` or `[d1]`. History is kept permanently on the web only
 when both `APP_PASSWORD` and the database are set.
 
 ## What will not work well on the web

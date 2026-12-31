@@ -1,5 +1,7 @@
 """
-TiDB Cloud Database Integration & Persistence Layer for OmniStream.
+Cloud Database Integration & Persistence Layer for OmniStream.
+
+Uses Cloudflare D1 when it is configured (see d1.py), otherwise TiDB Cloud.
 
 Provides a robust MySQL-compatible repository with SSL/TLS encryption for TiDB Cloud Serverless,
 automatic versioned schema migrations, health checks, parameterized queries,
@@ -15,6 +17,8 @@ import logging
 import threading
 import uuid
 from typing import Dict, Any, List, Optional, Tuple
+
+from .d1 import SCHEMA_V1 as D1_SCHEMA_V1, D1Connection
 
 logger = logging.getLogger("omnistream.database")
 
@@ -110,8 +114,30 @@ def get_db_config() -> Dict[str, Any]:
     return cfg
 
 
+def get_d1_config() -> Dict[str, str]:
+    """Reads the Cloudflare D1 settings from Streamlit secrets, the environment, or .env."""
+    names = {"account_id": "D1_ACCOUNT_ID", "database_id": "D1_DATABASE_ID", "api_token": "D1_API_TOKEN"}
+    section: Any = {}
+    try:
+        import streamlit as st
+        section = st.secrets.get("d1", {}) or {}
+    except Exception:
+        pass  # No secrets file exists. That is normal on a PC.
+    local_env = _load_env_file()
+    return {
+        key: str(os.environ.get(env) or section.get(key) or local_env.get(env) or "").strip()
+        for key, env in names.items()
+    }
+
+
+def is_d1_configured() -> bool:
+    return all(get_d1_config().values())
+
+
 def is_db_configured() -> bool:
-    """Returns True if minimum required TiDB connection parameters are present."""
+    """Returns True if Cloudflare D1 or TiDB connection settings are present."""
+    if is_d1_configured():
+        return True
     cfg = get_db_config()
     return bool(cfg.get("host") and cfg.get("user") and cfg.get("database"))
 
@@ -126,7 +152,7 @@ def mask_string(val: str, show_start: int = 3, show_end: int = 3) -> str:
 
 
 class TiDBConnectionManager:
-    """Manages secure TLS connections to TiDB Cloud."""
+    """Opens connections to Cloudflare D1 or, over TLS, to TiDB Cloud."""
 
     @staticmethod
     def get_connection(timeout: int = 5):
@@ -134,6 +160,9 @@ class TiDBConnectionManager:
         Establishes a secure connection to TiDB Cloud using PyMySQL with TLS.
         Raises RuntimeError if PyMySQL is not installed or if credentials are missing.
         """
+        if is_d1_configured():
+            return D1Connection(**get_d1_config(), timeout=timeout)
+
         cfg = get_db_config()
         if not cfg["host"] or not cfg["user"] or not cfg["database"]:
             raise ValueError("TiDB database configuration is incomplete.")
@@ -230,17 +259,18 @@ def apply_migrations() -> Tuple[bool, str]:
     if not is_db_configured():
         return False, "Database not configured."
 
+    schema = D1_SCHEMA_V1 if is_d1_configured() else MIGRATION_V1_SQL
     try:
         with TiDBConnectionManager.get_connection() as conn:
             with conn.cursor() as cur:
                 # Ensure migration table exists
-                cur.execute(MIGRATION_V1_SQL[0])
+                cur.execute(schema[0])
                 cur.execute("SELECT version FROM schema_migrations WHERE version = 1")
                 row = cur.fetchone()
 
                 if not row:
                     # Apply V1
-                    for stmt in MIGRATION_V1_SQL[1:]:
+                    for stmt in schema[1:]:
                         cur.execute(stmt)
                     cur.execute(
                         "INSERT INTO schema_migrations (version, description) VALUES (%s, %s)",
@@ -292,12 +322,21 @@ def get_database_status() -> Dict[str, Any]:
             "database": "",
             "version": 0,
             "label": "Not configured (Using Local Storage)",
-            "message": "TiDB Cloud credentials not set. Falling back to local JSON files.",
+            "message": "No cloud database is set up. Falling back to local JSON files.",
             "error": None,
         }
 
-    masked_host = mask_string(cfg.get("host", ""), 4, 10)
-    db_name = cfg.get("database", "")
+    if is_d1_configured():
+        d1_cfg = get_d1_config()
+        provider = "Cloudflare D1"
+        secret = d1_cfg["api_token"]
+        masked_host = mask_string(d1_cfg["database_id"], 4, 4)
+        db_name = "D1"
+    else:
+        provider = "TiDB"
+        secret = cfg.get("password", "")
+        masked_host = mask_string(cfg.get("host", ""), 4, 10)
+        db_name = cfg.get("database", "")
 
     try:
         with TiDBConnectionManager.get_connection(timeout=3) as conn:
@@ -333,14 +372,14 @@ def get_database_status() -> Dict[str, Any]:
             "host": masked_host,
             "database": db_name,
             "version": version,
-            "label": f"Connected to TiDB ({masked_host})",
-            "message": "Connected to TiDB Cloud Serverless.",
+            "label": f"Connected to {provider} ({masked_host})",
+            "message": f"Connected to {provider}.",
             "error": None,
         }
     except Exception as exc:
         err_msg = str(exc)
         # Strip potential password leak from exception message
-        safe_msg = err_msg.replace(cfg.get("password", "___"), "***") if cfg.get("password") else err_msg
+        safe_msg = err_msg.replace(secret, "***") if secret else err_msg
         return {
             "status": "Connection failed",
             "connected": False,
@@ -348,7 +387,7 @@ def get_database_status() -> Dict[str, Any]:
             "database": db_name,
             "version": 0,
             "label": "Connection failed (Using Local Storage)",
-            "message": f"Unable to reach TiDB Cloud: {safe_msg[:120]}",
+            "message": f"Unable to reach {provider}: {safe_msg[:120]}",
             "error": safe_msg[:200],
         }
 
@@ -395,7 +434,7 @@ class CloudHistoryRepository:
                 _save_local_history_record(rec_id, url, title, platform, format_type, resolution, size_str, file_path, thumbnail, status, now_ts)
                 return True
             except Exception as e:
-                logger.warning("TiDB write failed, falling back to local JSON: %s", e)
+                logger.warning("Cloud database write failed, falling back to local JSON: %s", e)
 
         # Fallback to local storage
         return _save_local_history_record(rec_id, url, title, platform, format_type, resolution, size_str, file_path, thumbnail, status, now_ts)
@@ -451,7 +490,7 @@ class CloudHistoryRepository:
                         rows = cur.fetchall()
                         return list(rows)
             except Exception as e:
-                logger.warning("TiDB query failed, falling back to local history: %s", e)
+                logger.warning("Cloud database query failed, falling back to local history: %s", e)
 
         # Fallback to local search
         return _search_local_history(query, platform_filter, type_filter, sort_by)
@@ -464,7 +503,7 @@ class CloudHistoryRepository:
                     with conn.cursor() as cur:
                         cur.execute("DELETE FROM download_history WHERE id = %s OR url = %s", (record_id, record_id))
             except Exception as e:
-                logger.warning("TiDB delete failed: %s", e)
+                logger.warning("Cloud database delete failed: %s", e)
         # Always remove from local JSON cache as well
         return _delete_local_history(record_id)
 
@@ -476,7 +515,7 @@ class CloudHistoryRepository:
                     with conn.cursor() as cur:
                         cur.execute("TRUNCATE TABLE download_history")
             except Exception as e:
-                logger.warning("TiDB truncate failed: %s", e)
+                logger.warning("Cloud database truncate failed: %s", e)
         return _clear_local_history()
 
 
@@ -505,7 +544,7 @@ class CloudFavoritesRepository:
                 _save_local_favorite(fav_id, url, title, platform, name, now_ts)
                 return True
             except Exception as e:
-                logger.warning("TiDB add favorite failed, falling back to local: %s", e)
+                logger.warning("Cloud database add favorite failed, falling back to local: %s", e)
 
         return _save_local_favorite(fav_id, url, title, platform, name, now_ts)
 
@@ -527,7 +566,7 @@ class CloudFavoritesRepository:
                         )
                         return list(cur.fetchall())
             except Exception as e:
-                logger.warning("TiDB load favorites failed, using local: %s", e)
+                logger.warning("Cloud database load favorites failed, using local: %s", e)
         return _load_local_favorites()
 
     @staticmethod
@@ -538,7 +577,7 @@ class CloudFavoritesRepository:
                     with conn.cursor() as cur:
                         cur.execute("DELETE FROM favorites WHERE id = %s OR url = %s", (fav_id_or_url, fav_id_or_url))
             except Exception as e:
-                logger.warning("TiDB remove favorite failed: %s", e)
+                logger.warning("Cloud database remove favorite failed: %s", e)
         return _remove_local_favorite(fav_id_or_url)
 
     @staticmethod
@@ -549,7 +588,7 @@ class CloudFavoritesRepository:
                     with conn.cursor() as cur:
                         cur.execute("TRUNCATE TABLE favorites")
             except Exception as e:
-                logger.warning("TiDB clear favorites failed: %s", e)
+                logger.warning("Cloud database clear favorites failed: %s", e)
         return _clear_local_favorites()
 
 
@@ -570,7 +609,7 @@ class CloudSettingsRepository:
                             except Exception:
                                 return row["setting_value"]
             except Exception as e:
-                logger.debug("TiDB get_setting failed: %s", e)
+                logger.debug("Cloud database get_setting failed: %s", e)
         return None
 
     @staticmethod
@@ -594,7 +633,7 @@ class CloudSettingsRepository:
                         )
                 return True
             except Exception as e:
-                logger.warning("TiDB save_setting failed: %s", e)
+                logger.warning("Cloud database save_setting failed: %s", e)
         return False
 
 
